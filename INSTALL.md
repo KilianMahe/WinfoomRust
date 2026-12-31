@@ -2,7 +2,7 @@
 
 > **Project status: stable release**
 
-Current version: **1.0.1**
+Current version: **1.1.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -35,7 +35,7 @@ cargo --version
 
 ## Building
 
-All dependencies are Rust crates managed automatically by Cargo.
+All dependencies are Rust crates managed automatically by Cargo. On Linux, `pkg-config` and the OpenSSL headers (`libssl-dev` on Debian and Ubuntu) are also needed.
 
 ```bash
 # Navigate to the folder
@@ -76,11 +76,11 @@ The application will automatically create a configuration file at:
 
 1. **Launch the application** - A graphical window will open
 2. **Configure the upstream proxy:**
-   - Select the proxy type (HTTP, SOCKS4, SOCKS5, PAC, or DIRECT)
-   - Enter the proxy host and port
-   - Configure authentication if needed
+   - Select the type (HTTP, PAC file, SOCKS5, SOCKS4, or None)
+   - Enter the proxy address and port, or the PAC file
+   - Choose the sign-in if needed
 3. **Configure the local port** (default: 3129)
-4. **Start the proxy** by clicking "▶ Start proxy"
+4. **Start the proxy** by clicking **Start**
 5. **Configure your applications** to use `127.0.0.1:3129` as proxy
 6. **Access logs** via the **Help** menu → **Open logs folder**
 7. **Open config folder** via the **Help** menu → **Open config folder**
@@ -113,7 +113,7 @@ use_current_credentials = true
 
 > NTLM/Kerberos mode via current Windows credentials (`use_current_credentials = true`) is supported on Windows.
 
-### HTTP Proxy with manual authentication
+### HTTP Proxy with a password (BASIC)
 
 ```toml
 proxy_type = "HTTP"
@@ -123,7 +123,9 @@ local_port = 3129
 use_current_credentials = false
 proxy_username = "DOMAIN\\username"
 proxy_password = "password"
-http_auth_protocol = "NTLM"
+http_auth_protocol = "BASIC"
+# Needed when the proxy itself does not use HTTPS
+allow_insecure_basic = true
 ```
 
 ### SOCKS5 Proxy

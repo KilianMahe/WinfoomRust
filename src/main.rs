@@ -109,9 +109,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Logs directory: {:?}", log_dir);
     tracing::info!("Log retention: {} files max", MAX_LOG_FILES);
 
-    let window_icon = std::fs::read("assets/icon.png")
-        .ok()
-        .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok());
+    let window_icon =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/window-icon.png")).ok();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([760.0, 720.0])
