@@ -8,13 +8,14 @@ Current version: **1.1.0**
 
 **This project is open source and developed with AI assistance.**
 
-![alt text](WinfoomRust.jpg "WinfoomRust")
+![WinfoomRust main window, with the proxy running](WinfoomRust.png)
 
 ---
 
 ## Table of Contents
 
 - [Overview](#overview)
+- [What's New in 1.1.0](#whats-new-in-110)
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
@@ -32,6 +33,14 @@ Current version: **1.1.0**
 WinfoomRust is a reimplementation of [Winfoom](https://github.com/ecovaci/winfoom) in Rust.  
 The application exposes a local proxy (default `127.0.0.1:3129`) and relays requests to an upstream proxy, handling authentication and connectivity scenarios.
 
+## What's New in 1.1.0
+
+- **`docker push`:** uploads are streamed without a size limit, and `https://` registries work behind an NTLM proxy.
+- **New main window:** all the settings are on one page, with a clear running state.
+- **WSL:** the proxy can also listen on the WSL network, and gives the commands to paste in WSL.
+- **PAC:** each host gets its own answer, and an error page is no longer accepted as a PAC file.
+- **Stop** closes the open connections, and an unreadable `config.toml` is copied instead of lost.
+
 ## Features
 
 - Upstream proxy types:
@@ -48,6 +57,8 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - Manual `BASIC`: supported
   - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests and HTTPS `CONNECT` tunnels
   - `NTLM` / `KERBEROS` with manual credentials: not supported
+- Streamed uploads and downloads, `docker push` included
+- WSL support: optional listener on the WSL network, with ready-to-paste commands for the terminal and Docker
 - `egui` graphical interface
 - Windows notification area (tray):
   - Left click: restore window
@@ -59,11 +70,17 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
 
 ## Quick Start
 
+### Download (Windows)
+
+Download `winfoomrust.exe` from the [latest release](https://github.com/KilianMahe/WinfoomRust/releases/latest) and run it. There is nothing to install.
+
+To build it yourself, follow the next steps.
+
 ### Prerequisites
 
 - Rust `1.89+`
 - Windows, Linux, or macOS
-- **No native dependencies** (all dependencies are managed by Cargo)
+- No other dependency on Windows. On Linux, `pkg-config` and the OpenSSL headers (`libssl-dev` on Debian and Ubuntu)
 
 ### Build
 
@@ -115,11 +132,12 @@ All dependencies are Rust crates managed automatically by Cargo during compilati
 ## Usage
 
 1. Launch the application.
-2. Select a proxy type (`HTTP`, `SOCKS4`, `SOCKS5`, `PAC`, `DIRECT`).
-3. Enter the upstream proxy details (host/port).
-4. Configure authentication if needed.
-5. Start the local proxy.
-6. Configure client applications to use `127.0.0.1:3129`.
+2. In **Company proxy**, select the type: `HTTP`, `PAC file`, `SOCKS5`, `SOCKS4` or `None (direct)`.
+3. Enter the address and port of the proxy, or the PAC file.
+4. Choose the **Sign-in**: `None`, `Windows session (NTLM)`, `Windows session (Kerberos)` or `Password (BASIC)`.
+5. Click **Start**. The settings can be changed again after **Stop**.
+6. Click **Test** in **Check the connection**.
+7. Configure client applications to use `127.0.0.1:3129`.
 
 ### PAC Mode
 
@@ -161,6 +179,7 @@ proxy_port = 8080
 local_port = 3129
 listen_wsl = false
 
+http_auth_enabled = true
 use_current_credentials = true
 proxy_username = ""
 proxy_password = ""
