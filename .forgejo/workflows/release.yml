@@ -1,0 +1,63 @@
+# Publication d'une version sur GitHub, au push d'un tag vX.Y.Z :
+#   1. contrôles : le tag est sur main et correspond à Cargo.toml ;
+#   2. tests, puis construction de winfoomrust.exe ;
+#   3. envoi du tag et de main sur GitHub (jamais en force), puis release GitHub
+#      avec l'exécutable. Les notes sont le message du tag.
+# L'étape 3 peut être relancée sans dégât.
+#
+# Essai sans rien publier : un tag v0.0.0-dryrun.1 sur un commit de main, à
+# supprimer ensuite.
+#
+# Secret du dépôt Forgejo : GH_TOKEN, jeton GitHub qui peut écrire dans le dépôt.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GH_REPOSITORY: KilianMahe/WinfoomRust
+
+jobs:
+  release:
+    runs-on: docker
+    container:
+      image: rust:1.93.1-slim-trixie
+    steps:
+      - name: Outils
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git nodejs curl jq pkg-config libssl-dev gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Contrôles
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          git config --global --add safe.directory "$PWD"
+          # Le checkout peut remplacer un tag annoté par un tag simple
+          git fetch -q --force --tags origin
+          git merge-base --is-ancestor "$TAG" origin/main ||
+            { echo "Le tag $TAG n'est pas sur main." >&2; exit 1; }
+          case "$TAG" in
+            *dryrun*) echo "ESSAI=1" >> "$GITHUB_ENV" ;;
+            *)
+              VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+              [ "$TAG" = "v$VERSION" ] ||
+                { echo "Cargo.toml est en $VERSION, le tag est $TAG." >&2; exit 1; }
+              ;;
+          esac
+      - name: Tests
+        run: cargo test --locked
+      - name: Construction
+        run: sh .forgejo/scripts/build-windows.sh
+      - name: Publication sur GitHub
+        if: env.ESSAI != '1'
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: sh .forgejo/scripts/github-release.sh "$GITHUB_REF_NAME" target/x86_64-pc-windows-gnu/release/winfoomrust.exe

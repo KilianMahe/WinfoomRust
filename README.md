@@ -243,6 +243,12 @@ src/
 └── config.rs    # Config loading/saving
 ```
 
+### Tests and Releases
+
+- Forgejo Actions run the tests on each push to `main` and each pull request (`.forgejo/workflows/tests.yml`). They run on Linux: the NTLM tests only run with `cargo test` on Windows.
+- To publish a version: set it in `Cargo.toml`, merge to `main`, then push an annotated tag `vX.Y.Z`. Forgejo tests and builds `winfoomrust.exe`, then sends the tag, `main` and the executable to GitHub. The tag message becomes the release notes.
+- The Forgejo repository needs the secret `GH_TOKEN`, a GitHub token that can write to the repository. A tag `v0.0.0-dryrun.1` runs everything except the publication.
+
 ### Core Technologies
 
 | Component | Crate | Role |
