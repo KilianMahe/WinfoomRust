@@ -92,7 +92,10 @@ fn init_tracing(log_dir: &Path, log_level: &str) -> tracing_appender::non_blocki
 async fn main() -> anyhow::Result<()> {
 
     // Load configuration
-    let config = config::Config::load().unwrap_or_default();
+    let (config, config_error) = match config::Config::load() {
+        Ok(config) => (config, None),
+        Err(e) => (config::Config::default(), Some(e.to_string())),
+    };
 
     // Prepare logs directory
     let log_dir = prepare_log_dir();
@@ -100,6 +103,9 @@ async fn main() -> anyhow::Result<()> {
     let _log_guard = init_tracing(&log_dir, &config.log_level);
 
     tracing::info!("Starting WinfoomRust");
+    if let Some(error) = &config_error {
+        tracing::error!("{}", error);
+    }
     tracing::info!("Logs directory: {:?}", log_dir);
     tracing::info!("Log retention: {} files max", MAX_LOG_FILES);
 
@@ -128,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     match eframe::run_native(
         "WinfoomRust",
         options,
-        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, &cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, config_error, &cc.egui_ctx)))),
     ) {
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("eframe error: {:?}", e)),

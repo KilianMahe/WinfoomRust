@@ -244,20 +244,18 @@ impl PacResolver {
 
     /// Resolves proxies for a given URL
     pub async fn resolve(self: &Arc<Self>, url: &str) -> Result<Vec<String>> {
-        let keys = cache_keys(url);
-        let parent_key = keys.parent_key.clone();
-        let url_owned = url.to_string();
+        let key = cache_key(url);
 
         loop {
             let mut state = self.state.lock().await;
 
             if let Some((cached, is_fresh)) =
-                get_cached_from_state(&mut state, &keys, self.cache_ttl, self.stale_ttl)
+                get_cached_from_state(&mut state, &key, self.cache_ttl, self.stale_ttl)
             {
                 if is_fresh {
                     tracing::debug!(
                         "PAC cache hit (fresh) for key={} (url={})",
-                        keys.exact_key,
+                        key,
                         url
                     );
                     return Ok(cached);
@@ -265,45 +263,47 @@ impl PacResolver {
 
                 tracing::debug!(
                     "PAC cache hit (stale) for key={} (url={}), background refresh",
-                    keys.exact_key,
+                    key,
                     url
                 );
 
-                self.spawn_refresh_if_needed(&mut state, &parent_key, &url_owned);
+                self.spawn_refresh_if_needed(&mut state, &key, url);
 
                 return Ok(cached);
             }
 
-            if let Some(notify) = state.in_flight.get(&parent_key).cloned() {
+            if let Some(notify) = state.in_flight.get(&key).cloned() {
+                // Created before the lock is released, or the wake-up could be missed
+                let notified = notify.notified();
                 drop(state);
-                notify.notified().await;
+                notified.await;
                 continue;
             }
 
             let notify = Arc::new(Notify::new());
-            state.in_flight.insert(parent_key.clone(), Arc::clone(&notify));
+            state.in_flight.insert(key.clone(), Arc::clone(&notify));
             drop(state);
 
-            return self.resolve_for_key(parent_key.clone(), url_owned.clone()).await;
+            return self.resolve_for_key(key, url.to_string()).await;
         }
     }
 
     fn spawn_refresh_if_needed(
         self: &Arc<Self>,
         state: &mut PacState,
-        parent_key: &str,
+        key: &str,
         url: &str,
     ) {
-        if state.in_flight.contains_key(parent_key) {
+        if state.in_flight.contains_key(key) {
             return;
         }
 
         let notify = Arc::new(Notify::new());
-        state.in_flight.insert(parent_key.to_string(), Arc::clone(&notify));
+        state.in_flight.insert(key.to_string(), Arc::clone(&notify));
 
         let resolver = Arc::clone(self);
         let refresh_url = url.to_string();
-        let refresh_key = parent_key.to_string();
+        let refresh_key = key.to_string();
         tokio::spawn(async move {
             let _ = resolver.resolve_for_key(refresh_key, refresh_url).await;
         });
@@ -315,7 +315,7 @@ impl PacResolver {
         }
     }
 
-    async fn resolve_for_key(self: &Arc<Self>, parent_key: String, url: String) -> Result<Vec<String>> {
+    async fn resolve_for_key(self: &Arc<Self>, key: String, url: String) -> Result<Vec<String>> {
         let resolver = Arc::clone(self);
         let url_for_blocking = url.clone();
         let resolved = tokio::task::spawn_blocking(move || resolver.resolve_blocking(&url_for_blocking)).await;
@@ -332,11 +332,17 @@ impl PacResolver {
             }
         };
 
-        let keys = cache_keys(&url);
         let mut state = self.state.lock().await;
-        put_cache_in_state(&mut state, &keys, result.clone(), kind);
+        state.cache.insert(
+            key.clone(),
+            CacheEntry {
+                stored_at: Instant::now(),
+                proxies: result.clone(),
+                kind,
+            },
+        );
 
-        if let Some(notify) = state.in_flight.remove(&parent_key) {
+        if let Some(notify) = state.in_flight.remove(&key) {
             notify.notify_waiters();
         }
 
@@ -381,7 +387,16 @@ impl PacResolver {
 
 // ─── PAC file loading ───────────────────────────────────────────────────────────────
 
+/// Loads the file, and refuses an error or sign-in page served in its place.
 fn load_pac_script(pac_url: &str) -> Result<String> {
+    let script = read_pac_script(pac_url)?;
+    if !script.contains("FindProxyForURL") {
+        anyhow::bail!("{} is not a PAC file: FindProxyForURL is missing", pac_url.trim());
+    }
+    Ok(script)
+}
+
+fn read_pac_script(pac_url: &str) -> Result<String> {
     let trimmed = pac_url.trim();
 
     if trimmed.is_empty() {
@@ -418,6 +433,7 @@ fn download_remote_pac_script(url: &str) -> Result<String> {
         .name("pac-download".to_string())
         .spawn(move || -> Result<String> {
             let response = reqwest::blocking::get(&url_owned)
+                .and_then(|response| response.error_for_status())
                 .map_err(|e| anyhow::anyhow!("PAC download error from {}: {}", url_owned, e))?;
 
             response
@@ -972,62 +988,31 @@ fn parse_pac_result(result: &str) -> Vec<String> {
 
 // ─── Cache et helpers ────────────────────────────────────────────────────────
 
-struct CacheKeys {
-    exact_key: String,
-    parent_key: String,
-}
-
-fn cache_keys(url: &str) -> CacheKeys {
+/// A PAC file may give another answer for each host, so nothing is shared between
+/// the hosts of a domain.
+fn cache_key(url: &str) -> String {
     if let Ok(parsed) = url::Url::parse(url) {
         if let Some(host) = parsed.host_str() {
-            let host_lc = host.to_ascii_lowercase();
             let port = parsed.port_or_known_default().unwrap_or(0);
-            let exact_key = format!("{}:{}", host_lc, port);
-
-            let parent_host = parent_domain(&host_lc).unwrap_or_else(|| host_lc.clone());
-            let parent_key = format!("{}:{}", parent_host, port);
-
-            return CacheKeys { exact_key, parent_key };
+            return format!("{}://{}:{}", parsed.scheme(), host.to_ascii_lowercase(), port);
         }
     }
 
-    let fallback = url.to_ascii_lowercase();
-    CacheKeys {
-        exact_key: fallback.clone(),
-        parent_key: fallback,
-    }
-}
-
-fn parent_domain(host: &str) -> Option<String> {
-    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 2 {
-        Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
-    } else {
-        None
-    }
+    url.to_ascii_lowercase()
 }
 
 fn get_cached_from_state(
     state: &mut PacState,
-    keys: &CacheKeys,
+    key: &str,
     cache_ttl: Duration,
     stale_ttl: Duration,
 ) -> Option<(Vec<String>, bool)> {
-    if let Some(entry) = state.cache.get(&keys.exact_key).cloned() {
-        if let Some(result) = cache_entry_status(&entry, cache_ttl, stale_ttl) {
+    if let Some(entry) = state.cache.get(key) {
+        if let Some(result) = cache_entry_status(entry, cache_ttl, stale_ttl) {
             return Some(result);
         }
     }
-    state.cache.remove(&keys.exact_key);
-
-    if keys.parent_key != keys.exact_key {
-        if let Some(entry) = state.cache.get(&keys.parent_key).cloned() {
-            if let Some(result) = cache_entry_status(&entry, cache_ttl, stale_ttl) {
-                return Some(result);
-            }
-        }
-        state.cache.remove(&keys.parent_key);
-    }
+    state.cache.remove(key);
 
     None
 }
@@ -1055,34 +1040,6 @@ fn cache_entry_status(
     }
 }
 
-fn put_cache_in_state(
-    state: &mut PacState,
-    keys: &CacheKeys,
-    proxies: Vec<String>,
-    kind: CacheEntryKind,
-) {
-    let now = Instant::now();
-    state.cache.insert(
-        keys.exact_key.clone(),
-        CacheEntry {
-            stored_at: now,
-            proxies: proxies.clone(),
-            kind,
-        },
-    );
-
-    if kind == CacheEntryKind::Positive && keys.parent_key != keys.exact_key {
-        state.cache.insert(
-            keys.parent_key.clone(),
-            CacheEntry {
-                stored_at: now,
-                proxies,
-                kind,
-            },
-        );
-    }
-}
-
 /// Normalizes the URL path: if the path is empty, adds a trailing `/`.
 fn normalize_url_path(url: &str) -> Option<String> {
     if let Ok(mut parsed) = url::Url::parse(url) {
@@ -1101,7 +1058,52 @@ fn normalize_url_path(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_pac_script, parse_pac_result, sh_exp_match};
+    use super::{evaluate_pac_script, load_pac_script, parse_pac_result, sh_exp_match, PacResolver};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    /// Serves one response, and returns the URL to ask for.
+    fn serve_once(status: &'static str, body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/proxy.pac", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+        });
+        url
+    }
+
+    const PAC: &str = "function FindProxyForURL(url, host) { \
+        return host == 'intranet.corp.com' ? 'DIRECT' : 'PROXY p:8080'; }";
+
+    #[tokio::test]
+    async fn hosts_of_one_domain_keep_their_own_answer() {
+        let url = serve_once("200 OK", PAC);
+        let resolver = tokio::task::spawn_blocking(move || PacResolver::new(&url, 300, 900))
+            .await
+            .unwrap()
+            .unwrap();
+        let resolver = Arc::new(resolver);
+        // Twice, so that the second answers come from the cache
+        for _ in 0..2 {
+            assert_eq!(resolver.resolve("https://intranet.corp.com/").await.unwrap(), ["DIRECT"]);
+            assert_eq!(resolver.resolve("https://www.corp.com/").await.unwrap(), ["PROXY p:8080"]);
+        }
+    }
+
+    #[test]
+    fn only_a_pac_file_is_accepted() {
+        assert!(load_pac_script(&serve_once("200 OK", PAC)).is_ok());
+        assert!(load_pac_script(&serve_once("404 Not Found", PAC)).is_err());
+        assert!(load_pac_script(&serve_once("200 OK", "<html>Sign in</html>")).is_err());
+    }
 
     fn eval_temporal_guard(expression: &str) -> String {
         let script = format!(

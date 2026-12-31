@@ -61,7 +61,7 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
 
 ### Prerequisites
 
-- Rust `1.75+`
+- Rust `1.89+`
 - Windows, Linux, or macOS
 - **No native dependencies** (all dependencies are managed by Cargo)
 
@@ -147,6 +147,8 @@ The configuration file is saved automatically:
 
 - Windows: `%APPDATA%\winfoom-rust\config.toml`
 - Linux/macOS: `~/.config/winfoom-rust/config.toml`
+
+If this file cannot be read, the application says so, copies it to `config.invalid.toml` and starts with the default values.
 
 Warning: manual proxy passwords are currently stored in plain text in `config.toml`.
 
@@ -246,10 +248,10 @@ src/
 | Component | Crate | Role |
 |-----------|-------|------|
 | GUI | `egui` / `eframe` 0.28 | Desktop graphical interface |
-| Proxy server | `hyper` 1.4 + `tokio` 1.38 | Asynchronous HTTP server |
-| HTTP client | `reqwest` 0.12 | HTTP client (upstream + PAC download) |
+| Proxy server | `tokio` 1 | Asynchronous networking, HTTP/1 relaying in `relay.rs` |
+| HTTP client | `reqwest` 0.12 | PAC download and connection test |
 | PAC evaluation | `boa_engine` 0.20 | Pure Rust JavaScript engine |
-| Windows Auth | `windows` 0.58 | SSPI (NTLM/Kerberos) |
+| Windows Auth | `windows-sys` 0.59 | SSPI (NTLM/Kerberos) |
 
 ## Roadmap
 

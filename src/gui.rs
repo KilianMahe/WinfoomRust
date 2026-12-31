@@ -64,7 +64,7 @@ struct PacSelectionInfo {
 }
 
 impl WinfoomrustApp {
-    pub fn new(config: Config, ctx: &egui::Context) -> Self {
+    pub fn new(config: Config, config_error: Option<String>, ctx: &egui::Context) -> Self {
         ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -77,7 +77,7 @@ impl WinfoomrustApp {
             proxy_server: Arc::new(TokioMutex::new(None)),
             run_state: ProxyRunState::Stopped,
             status_message: "Proxy stopped".to_string(),
-            error_message: Arc::new(Mutex::new(String::new())),
+            error_message: Arc::new(Mutex::new(config_error.unwrap_or_default())),
             show_password: false,
             runtime: tokio::runtime::Runtime::new().unwrap(),
             initialized: false,

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio_socks::tcp::{Socks4Stream, Socks5Stream};
 
@@ -25,6 +25,9 @@ const EXCHANGE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Same, for a tunnel that one side has already finished with.
 const HALF_CLOSED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Pause after a failed accept, so that a lasting error does not use a whole core.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
+
 pub struct ProxyServer {
     config: Arc<Mutex<Config>>,
     auth_handler: Arc<AuthHandler>,
@@ -34,6 +37,8 @@ pub struct ProxyServer {
     server_handle: Option<tokio::task::JoinHandle<()>>,
     wsl_handle: Option<tokio::task::JoinHandle<()>>,
     wsl_listener: Arc<WslListener>,
+    /// Dropped on stop, which closes the open connections
+    running: Option<watch::Sender<()>>,
 }
 
 impl ProxyServer {
@@ -63,6 +68,7 @@ impl ProxyServer {
             server_handle: None,
             wsl_handle: None,
             wsl_listener: Arc::default(),
+            running: None,
         }
     }
 
@@ -110,7 +116,10 @@ impl ProxyServer {
             }
         }
         
+        let (running, stopped) = watch::channel(());
+        self.running = Some(running);
         let context = Arc::new(ClientContext {
+            stopped,
             config: startup_config.clone(),
             auth_handler,
             pac_resolver,
@@ -124,7 +133,13 @@ impl ProxyServer {
             Arc::clone(&context),
             Arc::clone(&self.wsl_listener),
         )));
-        let handle = tokio::spawn(accept_loop(listener, context));
+        let handle = tokio::spawn(async move {
+            loop {
+                // One failed connection must not stop the proxy
+                accept_loop(&listener, &context).await;
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            }
+        });
 
         self.server_handle = Some(handle);
         Ok(())
@@ -147,6 +162,7 @@ impl ProxyServer {
             handle.abort();
         }
         self.wsl_listener.set_status(WslStatus::default());
+        self.running = None;
 
         // Close the listener
         if let Some(listener) = self.listener.take() {
@@ -211,22 +227,28 @@ impl WslListener {
     }
 }
 
-async fn accept_loop(listener: TcpListener, context: Arc<ClientContext>) {
+/// Accepts connections until an error occurs.
+async fn accept_loop(listener: &TcpListener, context: &Arc<ClientContext>) {
     loop {
         match listener.accept().await {
             Ok((stream, client_addr)) => {
                 tracing::debug!("New connection from {}", client_addr);
-                let context = Arc::clone(&context);
-                tokio::spawn(async move { context.handle(stream, client_addr).await });
+                let context = Arc::clone(context);
+                tokio::spawn(async move {
+                    let mut stopped = context.stopped.clone();
+                    tokio::select! {
+                        _ = context.handle(stream, client_addr) => {}
+                        // Ends when the proxy stops, as nothing is ever sent
+                        _ = stopped.changed() => {}
+                    }
+                });
             }
             Err(e) => {
                 tracing::error!("Accept error: {}", e);
-                break;
+                return;
             }
         }
     }
-
-    tracing::info!("Server loop terminated");
 }
 
 /// Listens on the WSL adapter only, so that the proxy and its credentials stay
@@ -253,7 +275,9 @@ async fn serve_wsl(port: u16, context: Arc<ClientContext>, wsl_listener: Arc<Wsl
                     }
                 };
                 tokio::select! {
-                    _ = accept_loop(listener, Arc::clone(&context)) => {}
+                    _ = accept_loop(&listener, &context) => {
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    }
                     _ = network_change => {}
                 }
                 // Read the address again at once
@@ -273,6 +297,7 @@ async fn serve_wsl(port: u16, context: Arc<ClientContext>, wsl_listener: Arc<Wsl
 
 /// What every client connection needs.
 struct ClientContext {
+    stopped: watch::Receiver<()>,
     config: Config,
     auth_handler: Arc<AuthHandler>,
     pac_resolver: Option<Arc<PacResolver>>,

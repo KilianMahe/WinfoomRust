@@ -383,3 +383,28 @@ async fn ntlm_upload_sends_the_body_once() {
     let uploads: Vec<_> = log.iter().filter(|r| r.head.starts_with("PUT ")).map(|r| r.body_len).collect();
     assert_eq!(uploads, [LAYER]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_closes_the_open_tunnels() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (mut server, port) = start_proxy(|_| {}).await;
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    let (mut remote, _) = listener.accept().await.unwrap();
+    assert!(read_head(&mut client).await.unwrap().starts_with("HTTP/1.1 200"));
+    client.write_all(b"ping").await.unwrap();
+    remote.read_exact(&mut [0; 4]).await.unwrap();
+
+    server.stop().await.unwrap();
+    // A close or a reset both end the connection
+    for stream in [&mut client, &mut remote] {
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0; 1])).await;
+        assert!(matches!(read.expect("the tunnel is still open"), Ok(0) | Err(_)));
+    }
+
+    // The same port can be used again
+    server.start().await.unwrap();
+    TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+}
