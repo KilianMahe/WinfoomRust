@@ -1,6 +1,7 @@
 // Main entry point - launches the graphical interface
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bypass;
 mod config;
 mod proxy;
 mod relay;

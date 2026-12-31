@@ -43,6 +43,8 @@ pub struct Config {
     pub proxy_type: ProxyType,
     pub proxy_host: String,
     pub proxy_port: u16,
+    /// Addresses reached without the proxy, in HTTP and SOCKS modes
+    pub proxy_bypass: String,
     
     // Port local
     pub local_port: u16,
@@ -72,6 +74,8 @@ pub struct Config {
     // Cache PAC (en secondes)
     pub pac_cache_ttl_seconds: u64,
     pub pac_stale_ttl_seconds: u64,
+    /// Time between two readings of the PAC file, 0 to read it only once
+    pub pac_refresh_seconds: u64,
     
     // Auto-start
     pub autostart: bool,
@@ -91,6 +95,7 @@ impl Default for Config {
             proxy_type: ProxyType::HTTP,
             proxy_host: String::new(),
             proxy_port: 80,
+            proxy_bypass: String::new(),
             local_port: 3129,
             listen_wsl: false,
             http_auth_enabled: false,
@@ -107,6 +112,7 @@ impl Default for Config {
             blacklist_timeout: 200,
             pac_cache_ttl_seconds: 300,
             pac_stale_ttl_seconds: 900,
+            pac_refresh_seconds: 3600,
             autostart: false,
             start_minimized: false,
             autodetect: false,

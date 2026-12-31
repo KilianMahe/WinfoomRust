@@ -84,18 +84,31 @@ async fn fake_http_server(response: &'static str) -> (u16, Log) {
 }
 
 async fn start_proxy(change: impl FnOnce(&mut Config)) -> (ProxyServer, u16) {
-    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
     let mut config = Config {
         proxy_type: ProxyType::DIRECT,
-        local_port: port,
         http_auth_enabled: false,
         socket_timeout: 1,
         ..Config::default()
     };
     change(&mut config);
-    let mut server = ProxyServer::new(config);
-    server.start().await.unwrap();
-    (server, port)
+    // Another test may take the free port before the proxy opens it
+    for _ in 0..20 {
+        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        config.local_port = port;
+        let mut server = ProxyServer::new(config.clone());
+        match server.start().await {
+            Ok(()) => return (server, port),
+            Err(e) if port_is_taken(&e) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("no free port");
+}
+
+fn port_is_taken(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
 fn through_basic_proxy(config: &mut Config, port: u16) {
@@ -228,6 +241,67 @@ async fn expect_100_continue_is_relayed() {
     let answer = response(&mut client).await;
     assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
     assert_eq!(log.lock().unwrap()[0].body_len, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listed_addresses_do_not_use_the_proxy() {
+    let (proxy, proxy_log) = fake_http_server(CREATED).await;
+    let (registry, registry_log) = fake_http_server(CREATED).await;
+    let (_server, port) = start_proxy(|c| {
+        through_basic_proxy(c, proxy);
+        c.proxy_bypass = "other.test, 127.0.0.0/8".into();
+    })
+    .await;
+
+    for host in [format!("127.0.0.1:{registry}"), "registry.test".to_string()] {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!("PUT http://{host}/v2/x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        assert!(response(&mut client).await.starts_with("HTTP/1.1 201"));
+    }
+    // The company password must not leave with a direct request
+    let direct = registry_log.lock().unwrap();
+    assert_eq!(direct.len(), 1);
+    assert!(direct[0].head.starts_with("PUT /v2/x "), "{}", direct[0].head);
+    assert_eq!(header(&direct[0].head, "proxy-authorization"), None);
+    assert_eq!(proxy_log.lock().unwrap().len(), 1);
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(format!("CONNECT 127.0.0.1:{registry} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_head(&mut client).await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!(proxy_log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_before_the_pac_file_is_reachable() {
+    let (registry, _log) = fake_http_server(CREATED).await;
+    let path = std::env::temp_dir().join(format!("winfoomrust-late-{}.pac", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (_server, port) = start_proxy(|c| {
+        c.proxy_type = ProxyType::PAC;
+        c.proxy_pac_file_location = path.to_str().unwrap().into();
+    })
+    .await;
+    let request = format!("GET http://127.0.0.1:{registry}/ HTTP/1.1\r\nHost: r\r\n\r\n");
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let answer = response(&mut client).await;
+    assert!(answer.starts_with("HTTP/1.1 502") && answer.contains("PAC file"), "{answer}");
+
+    std::fs::write(&path, "function FindProxyForURL(url, host) { return 'DIRECT'; }").unwrap();
+    let mut answer = String::new();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        answer = response(&mut client).await;
+        if answer.starts_with("HTTP/1.1 201") {
+            break;
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -404,7 +478,15 @@ async fn stop_closes_the_open_tunnels() {
         assert!(matches!(read.expect("the tunnel is still open"), Ok(0) | Err(_)));
     }
 
-    // The same port can be used again
-    server.start().await.unwrap();
+    // The same port can be used again, once no other test holds it
+    let mut restarted = server.start().await;
+    for _ in 0..20 {
+        if !restarted.as_ref().is_err_and(port_is_taken) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        restarted = server.start().await;
+    }
+    restarted.unwrap();
     TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 }

@@ -2,6 +2,7 @@
 use crate::config::Config;
 use crate::config::ProxyType;
 use crate::auth::AuthHandler;
+use crate::bypass;
 use crate::pac::PacResolver;
 use crate::wsl::{self, WslNetwork};
 use anyhow::Result;
@@ -35,6 +36,7 @@ pub struct ProxyServer {
     dns_negative_cache: Arc<StdMutex<HashMap<String, Instant>>>,
     listener: Option<TcpListener>,
     server_handle: Option<tokio::task::JoinHandle<()>>,
+    pac_handle: Option<tokio::task::JoinHandle<()>>,
     wsl_handle: Option<tokio::task::JoinHandle<()>>,
     wsl_listener: Arc<WslListener>,
     /// Dropped on stop, which closes the open connections
@@ -43,29 +45,14 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn new(config: Config) -> Self {
-        let pac_resolver = if matches!(config.proxy_type, ProxyType::PAC) {
-            match PacResolver::shared(
-                &config.proxy_pac_file_location,
-                config.pac_cache_ttl_seconds,
-                config.pac_stale_ttl_seconds,
-            ) {
-                Ok(resolver) => Some(resolver),
-                Err(e) => {
-                    tracing::error!("Unable to initialize PacResolver: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         ProxyServer {
             config: Arc::new(Mutex::new(config.clone())),
             auth_handler: Arc::new(AuthHandler::new(config)),
-            pac_resolver,
+            pac_resolver: None,
             dns_negative_cache: Arc::new(StdMutex::new(HashMap::new())),
             listener: None,
             server_handle: None,
+            pac_handle: None,
             wsl_handle: None,
             wsl_listener: Arc::default(),
             running: None,
@@ -84,11 +71,17 @@ impl ProxyServer {
         drop(config);
 
         if matches!(startup_config.proxy_type, ProxyType::PAC) {
-            self.pac_resolver = Some(PacResolver::reload_shared(
+            if startup_config.proxy_pac_file_location.trim().is_empty() {
+                anyhow::bail!("PAC file URL is empty");
+            }
+            let resolver = Arc::new(PacResolver::new(
                 &startup_config.proxy_pac_file_location,
                 startup_config.pac_cache_ttl_seconds,
                 startup_config.pac_stale_ttl_seconds,
-            )?);
+            ));
+            // The network may not be ready yet: a failure is tried again below
+            resolver.reload().await;
+            self.pac_resolver = Some(resolver);
         } else {
             self.pac_resolver = None;
         }
@@ -102,18 +95,17 @@ impl ProxyServer {
         let dns_negative_cache = Arc::clone(&self.dns_negative_cache);
 
         if let Some(resolver) = self.pac_resolver.clone() {
-            if matches!(startup_config.proxy_type, ProxyType::PAC) {
-                let mut warmup_urls = Vec::new();
-                if !startup_config.proxy_test_url.trim().is_empty() {
-                    warmup_urls.push(startup_config.proxy_test_url.clone());
-                }
-                warmup_urls.push("https://example.com/".to_string());
-
-                tokio::spawn(async move {
-                    resolver.prewarm(&warmup_urls).await;
-                    tracing::info!("PAC preloading completed");
-                });
+            let mut warmup_urls = Vec::new();
+            if !startup_config.proxy_test_url.trim().is_empty() {
+                warmup_urls.push(startup_config.proxy_test_url.clone());
             }
+            warmup_urls.push("https://example.com/".to_string());
+
+            let refresh_seconds = startup_config.pac_refresh_seconds;
+            self.pac_handle = Some(tokio::spawn(async move {
+                resolver.prewarm(&warmup_urls).await;
+                resolver.keep_loaded(refresh_seconds).await;
+            }));
         }
         
         let (running, stopped) = watch::channel(());
@@ -149,6 +141,10 @@ impl ProxyServer {
         Arc::clone(&self.wsl_listener)
     }
 
+    pub fn pac_resolver(&self) -> Option<Arc<PacResolver>> {
+        self.pac_resolver.clone()
+    }
+
     pub async fn stop(&mut self) -> Result<()> {
         tracing::info!("Stopping proxy server");
         
@@ -159,6 +155,9 @@ impl ProxyServer {
         }
         
         if let Some(handle) = self.wsl_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.pac_handle.take() {
             handle.abort();
         }
         self.wsl_listener.set_status(WslStatus::default());
@@ -173,10 +172,7 @@ impl ProxyServer {
         // Wait a bit for the port to be released
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        if matches!(self.config.lock().await.proxy_type, ProxyType::PAC) {
-            PacResolver::clear_shared();
-            self.pac_resolver = None;
-        }
+        self.pac_resolver = None;
         
         tracing::info!("Proxy server stopped");
         Ok(())
@@ -802,6 +798,10 @@ async fn build_upstream_proxy_candidates(
             Ok(candidates)
         }
         ProxyType::HTTP | ProxyType::SOCKS4 | ProxyType::SOCKS5 => {
+            if bypass::matches(&config.proxy_bypass, request_url) {
+                tracing::debug!("URL {} is reached without the proxy", request_url);
+                return Ok(vec![None]);
+            }
             if config.proxy_host.trim().is_empty() {
                 return Err(anyhow::anyhow!("proxy_host est vide"));
             }

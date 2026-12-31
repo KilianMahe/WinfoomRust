@@ -15,10 +15,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
 const PAC_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+/// Time between two attempts while no PAC file could be loaded.
+pub const PAC_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const PAC_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct PacResolver {
-    pac_script: Mutex<String>,
-    _pac_url: String,
+    /// Empty until the file could be loaded
+    pac_script: Mutex<Option<String>>,
+    pac_url: String,
+    /// Why the last loading failed
+    load_error: Mutex<Option<String>>,
     state: TokioMutex<PacState>,
     cache_ttl: Duration,
     stale_ttl: Duration,
@@ -27,6 +33,8 @@ pub struct PacResolver {
 struct PacState {
     cache: HashMap<String, CacheEntry>,
     in_flight: HashMap<String, Arc<Notify>>,
+    /// Changes with the script, so that an answer of the old one is not kept
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -42,20 +50,10 @@ enum CacheEntryKind {
     Negative,
 }
 
-struct SharedResolverState {
-    pac_url: String,
-    cache_ttl_seconds: u64,
-    stale_ttl_seconds: u64,
-    resolver: Arc<PacResolver>,
-}
-
 struct PacVm {
     script_hash: u64,
     context: Context,
 }
-
-static SHARED_PAC_RESOLVER: Lazy<Mutex<Option<SharedResolverState>>> =
-    Lazy::new(|| Mutex::new(None));
 
 static USE_PAC_CONTEXT_CACHE: Lazy<bool> = Lazy::new(|| {
     let flag = env::var("WINFOOM_PAC_CONTEXT_CACHE")
@@ -154,84 +152,88 @@ fn pac_worker_loop(rx: mpsc::Receiver<PacEvalRequest>) {
     }
 }
 impl PacResolver {
-    pub fn shared(pac_url: &str, cache_ttl_seconds: u64, stale_ttl_seconds: u64) -> Result<Arc<Self>> {
-        let mut guard = SHARED_PAC_RESOLVER.lock().map_err(|e| {
-            anyhow::anyhow!("Unable to acquire shared PAC resolver lock: {}", e)
-        })?;
-
-        if let Some(state) = guard.as_ref() {
-            if state.pac_url == pac_url
-                && state.cache_ttl_seconds == cache_ttl_seconds
-                && state.stale_ttl_seconds == stale_ttl_seconds
-            {
-                return Ok(Arc::clone(&state.resolver));
-            }
-        }
-
-        let resolver = Arc::new(Self::new(pac_url, cache_ttl_seconds, stale_ttl_seconds)?);
-        *guard = Some(SharedResolverState {
+    /// The file is not read yet: see `reload`.
+    pub fn new(pac_url: &str, cache_ttl_seconds: u64, stale_ttl_seconds: u64) -> Self {
+        PacResolver {
+            pac_script: Mutex::new(None),
             pac_url: pac_url.to_string(),
-            cache_ttl_seconds,
-            stale_ttl_seconds,
-            resolver: Arc::clone(&resolver),
-        });
-
-        Ok(resolver)
-    }
-
-    pub fn reload_shared(pac_url: &str, cache_ttl_seconds: u64, stale_ttl_seconds: u64) -> Result<Arc<Self>> {
-        let mut guard = SHARED_PAC_RESOLVER.lock().map_err(|e| {
-            anyhow::anyhow!("Unable to acquire shared PAC resolver lock: {}", e)
-        })?;
-
-        let resolver = Arc::new(Self::new(pac_url, cache_ttl_seconds, stale_ttl_seconds)?);
-        *guard = Some(SharedResolverState {
-            pac_url: pac_url.to_string(),
-            cache_ttl_seconds,
-            stale_ttl_seconds,
-            resolver: Arc::clone(&resolver),
-        });
-
-        Ok(resolver)
-    }
-
-    pub fn clear_shared() {
-        if let Ok(mut guard) = SHARED_PAC_RESOLVER.lock() {
-            *guard = None;
-        }
-    }
-
-    /// Creates a new PacResolver instance with built-in JS evaluator
-    pub fn new(pac_url: &str, cache_ttl_seconds: u64, stale_ttl_seconds: u64) -> Result<Self> {
-        tracing::info!(
-            "Initializing PacResolver (pac_url={}, ttl={}s, stale={}s)",
-            pac_url,
-            cache_ttl_seconds,
-            stale_ttl_seconds
-        );
-
-        let cache_ttl = Duration::from_secs(cache_ttl_seconds.max(1));
-        let stale_ttl = Duration::from_secs(stale_ttl_seconds.max(cache_ttl_seconds.max(1)));
-
-        // Load PAC file content
-        let pac_script = load_pac_script(pac_url)?;
-        tracing::info!("PAC file loaded ({} bytes) from: {}", pac_script.len(), pac_url);
-        tracing::debug!("PAC content:\n{}", pac_script);
-
-        Ok(PacResolver {
-            pac_script: Mutex::new(pac_script),
-            _pac_url: pac_url.to_string(),
+            load_error: Mutex::new(None),
             state: TokioMutex::new(PacState {
                 cache: HashMap::new(),
                 in_flight: HashMap::new(),
+                generation: 0,
             }),
-            cache_ttl,
-            stale_ttl,
-        })
+            cache_ttl: Duration::from_secs(cache_ttl_seconds.max(1)),
+            stale_ttl: Duration::from_secs(stale_ttl_seconds.max(cache_ttl_seconds.max(1))),
+        }
+    }
+
+    /// Reads the file. If that fails, the previous one stays in use.
+    pub async fn reload(&self) {
+        let pac_url = self.pac_url.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_pac_script(&pac_url))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("PAC loading task error: {}", e)));
+
+        match loaded {
+            Ok(script) => {
+                *self.load_error.lock().unwrap() = None;
+                let new_script = {
+                    let mut current = self.pac_script.lock().unwrap();
+                    let changed = current.as_deref() != Some(script.as_str());
+                    if changed {
+                        tracing::info!("PAC file loaded ({} bytes) from: {}", script.len(), self.pac_url);
+                        tracing::debug!("PAC content:\n{}", script);
+                        *current = Some(script);
+                    }
+                    changed
+                };
+                if new_script {
+                    let mut state = self.state.lock().await;
+                    state.cache.clear();
+                    state.generation += 1;
+                }
+            }
+            Err(e) => {
+                let error = format!("{:#}", e);
+                let mut last = self.load_error.lock().unwrap();
+                // The same failure may come back every few seconds
+                if last.as_ref() != Some(&error) {
+                    tracing::warn!("Unable to load the PAC file: {}", error);
+                }
+                *last = Some(error);
+            }
+        }
+    }
+
+    /// Reads the file again from time to time, and more often until it is loaded.
+    pub async fn keep_loaded(&self, refresh_seconds: u64) {
+        loop {
+            if !self.is_loaded() {
+                tokio::time::sleep(PAC_RETRY_INTERVAL).await;
+            } else if refresh_seconds > 0 {
+                tokio::time::sleep(Duration::from_secs(refresh_seconds.max(60))).await;
+            } else {
+                return;
+            }
+            self.reload().await;
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.pac_script.lock().unwrap().is_some()
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error.lock().unwrap().clone()
     }
 
     /// Resolves proxies for a given URL
     pub async fn resolve(self: &Arc<Self>, url: &str) -> Result<Vec<String>> {
+        if !self.is_loaded() {
+            let cause = self.load_error().unwrap_or_default();
+            anyhow::bail!("The PAC file is not loaded yet. {}", cause);
+        }
         let key = cache_key(url);
 
         loop {
@@ -304,6 +306,7 @@ impl PacResolver {
     }
 
     async fn resolve_for_key(self: &Arc<Self>, key: String, url: String) -> Result<Vec<String>> {
+        let generation = self.state.lock().await.generation;
         let resolver = Arc::clone(self);
         let url_for_blocking = url.clone();
         let resolved = tokio::task::spawn_blocking(move || resolver.resolve_blocking(&url_for_blocking)).await;
@@ -321,14 +324,16 @@ impl PacResolver {
         };
 
         let mut state = self.state.lock().await;
-        state.cache.insert(
-            key.clone(),
-            CacheEntry {
-                stored_at: Instant::now(),
-                proxies: result.clone(),
-                kind,
-            },
-        );
+        if state.generation == generation {
+            state.cache.insert(
+                key.clone(),
+                CacheEntry {
+                    stored_at: Instant::now(),
+                    proxies: result.clone(),
+                    kind,
+                },
+            );
+        }
 
         if let Some(notify) = state.in_flight.remove(&key) {
             notify.notify_waiters();
@@ -338,9 +343,13 @@ impl PacResolver {
     }
 
     fn resolve_blocking(&self, url: &str) -> Result<Vec<String>> {
-        let pac_script = self.pac_script.lock().map_err(|e| {
-            anyhow::anyhow!("Unable to acquire PAC script lock: {}", e)
-        })?;
+        // Copied, so that a slow evaluation does not hold the lock
+        let pac_script = self
+            .pac_script
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("The PAC file is not loaded"))?;
 
         // Normalize URL: add trailing '/' if path is empty
         let normalized_url = normalize_url_path(url);
@@ -393,7 +402,7 @@ fn read_pac_script(pac_url: &str) -> Result<String> {
 
     // Remote URL (http/https)
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        tracing::info!("Downloading PAC file from: {}", trimmed);
+        tracing::debug!("Downloading PAC file from: {}", trimmed);
         return download_remote_pac_script(trimmed);
     }
 
@@ -409,7 +418,7 @@ fn read_pac_script(pac_url: &str) -> Result<String> {
         trimmed.to_string()
     };
 
-    tracing::info!("Reading local PAC file: {}", file_path);
+    tracing::debug!("Reading local PAC file: {}", file_path);
     let content = std::fs::read_to_string(&file_path)
         .map_err(|e| anyhow::anyhow!("PAC file read error '{}': {}", file_path, e))?;
     Ok(content)
@@ -420,9 +429,14 @@ fn download_remote_pac_script(url: &str) -> Result<String> {
     let join_handle = std::thread::Builder::new()
         .name("pac-download".to_string())
         .spawn(move || -> Result<String> {
-            let response = reqwest::blocking::get(&url_owned)
+            // Never through a proxy: the one of the system may be this application
+            let response = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(PAC_DOWNLOAD_TIMEOUT)
+                .build()
+                .and_then(|client| client.get(&url_owned).send())
                 .and_then(|response| response.error_for_status())
-                .map_err(|e| anyhow::anyhow!("PAC download error from {}: {}", url_owned, e))?;
+                .map_err(|e| anyhow::Error::from(e).context("PAC download error"))?;
 
             response
                 .text()
@@ -859,7 +873,7 @@ fn pac_alert(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 // ─── Utility functions ─────────────────────────────────────────────────────────────
 
 /// Implementation of shExpMatch (shell expression / glob matching)
-fn sh_exp_match(s: &str, pattern: &str) -> bool {
+pub fn sh_exp_match(s: &str, pattern: &str) -> bool {
     // Convert glob pattern to regex
     let mut regex_str = String::from("^");
     for ch in pattern.chars() {
@@ -1026,16 +1040,37 @@ mod tests {
     #[tokio::test]
     async fn hosts_of_one_domain_keep_their_own_answer() {
         let url = serve_once("200 OK", PAC);
-        let resolver = tokio::task::spawn_blocking(move || PacResolver::new(&url, 300, 900))
-            .await
-            .unwrap()
-            .unwrap();
-        let resolver = Arc::new(resolver);
+        let resolver = Arc::new(PacResolver::new(&url, 300, 900));
+        resolver.reload().await;
         // Twice, so that the second answers come from the cache
         for _ in 0..2 {
             assert_eq!(resolver.resolve("https://intranet.corp.com/").await.unwrap(), ["DIRECT"]);
             assert_eq!(resolver.resolve("https://www.corp.com/").await.unwrap(), ["PROXY p:8080"]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_reload_replaces_the_answers_and_a_failure_keeps_them() {
+        let path = std::env::temp_dir().join(format!("winfoomrust-{}.pac", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let resolver = Arc::new(PacResolver::new(path.to_str().unwrap(), 300, 900));
+
+        // Not ready yet: an error, and not a direct connection
+        resolver.reload().await;
+        assert!(resolver.load_error().is_some());
+        assert!(resolver.resolve("https://www.corp.com/").await.is_err());
+
+        for (content, expected, failed) in [
+            (PAC, "PROXY p:8080", false),
+            (&PAC.replace("p:8080", "q:8080"), "PROXY q:8080", false),
+            ("<html>Sign in</html>", "PROXY q:8080", true),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            resolver.reload().await;
+            assert_eq!(resolver.load_error().is_some(), failed);
+            assert_eq!(resolver.resolve("https://www.corp.com/").await.unwrap(), [expected]);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

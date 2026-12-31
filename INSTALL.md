@@ -2,7 +2,7 @@
 
 > **Project status: stable release**
 
-Current version: **1.1.0**
+Current version: **1.2.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -137,6 +137,14 @@ proxy_port = 1080
 local_port = 3129
 ```
 
+### Addresses reached without the proxy
+
+In HTTP and SOCKS modes, add for example:
+
+```toml
+proxy_bypass = "<local>, company.local, 10.0.0.0/8"
+```
+
 ### PAC Proxy
 
 ```toml
@@ -145,6 +153,7 @@ proxy_pac_file_location = "http://proxy.company.com/proxy.pac"
 local_port = 3129
 pac_cache_ttl_seconds = 300
 pac_stale_ttl_seconds = 900
+pac_refresh_seconds = 3600
 ```
 
 ### PAC Proxy (local file)
@@ -155,6 +164,7 @@ proxy_pac_file_location = "C:\\Users\\username\\proxy.pac"
 local_port = 3129
 pac_cache_ttl_seconds = 300
 pac_stale_ttl_seconds = 900
+pac_refresh_seconds = 3600
 ```
 
 ## Common Issues

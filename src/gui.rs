@@ -1,6 +1,7 @@
 // Graphical interface with egui
 use crate::config::{Config, ProxyType, HttpAuthProtocol};
-use crate::pac::PacResolver;
+use crate::bypass;
+use crate::pac::{PacResolver, PAC_RETRY_INTERVAL};
 use crate::proxy::{ProxyServer, WslListener, WslStatus};
 use crate::tray::{TrayController, TrayEvent};
 use crate::wsl::{self, WslNetwork};
@@ -21,7 +22,7 @@ enum ProxyRunState {
 }
 
 enum ProxyLifecycleEvent {
-    Started(Arc<WslListener>),
+    Started(Arc<WslListener>, Option<Arc<PacResolver>>),
     StartFailed(String),
     Stopped,
 }
@@ -47,6 +48,7 @@ pub struct WinfoomrustApp {
     egui_ctx: egui::Context,
     test_state: TestState,
     wsl_listener: Option<Arc<WslListener>>,
+    pac_resolver: Option<Arc<PacResolver>>,
     wsl_network: WslNetwork,
     wsl_checked_at: Instant,
 }
@@ -93,6 +95,7 @@ impl WinfoomrustApp {
             egui_ctx: ctx.clone(),
             test_state: TestState::Idle,
             wsl_listener: None,
+            pac_resolver: None,
             wsl_network: wsl::detect(),
             wsl_checked_at: Instant::now(),
         }
@@ -141,10 +144,11 @@ impl WinfoomrustApp {
                 }
             }
             
-            let wsl_listener = server.wsl_listener();
+            let started =
+                ProxyLifecycleEvent::Started(server.wsl_listener(), server.pac_resolver());
             let mut proxy_guard = proxy_server.lock().await;
             *proxy_guard = Some(server);
-            let _ = lifecycle_tx.send(ProxyLifecycleEvent::Started(wsl_listener));
+            let _ = lifecycle_tx.send(started);
             ctx.request_repaint();
         });
     }
@@ -203,9 +207,10 @@ impl WinfoomrustApp {
     fn sync_proxy_status_from_events(&mut self) {
         while let Ok(event) = self.proxy_lifecycle_rx.try_recv() {
             match event {
-                ProxyLifecycleEvent::Started(wsl_listener) => {
+                ProxyLifecycleEvent::Started(wsl_listener, pac_resolver) => {
                     self.run_state = ProxyRunState::Running;
                     self.wsl_listener = Some(wsl_listener);
+                    self.pac_resolver = pac_resolver;
                     self.test_state = TestState::Idle;
                     self.status_message =
                         format!("Proxy started on port {}", self.config.local_port);
@@ -213,12 +218,14 @@ impl WinfoomrustApp {
                 ProxyLifecycleEvent::StartFailed(message) => {
                     self.run_state = ProxyRunState::Stopped;
                     self.wsl_listener = None;
+                    self.pac_resolver = None;
                     self.test_state = TestState::Idle;
                     self.status_message = message;
                 }
                 ProxyLifecycleEvent::Stopped => {
                     self.run_state = ProxyRunState::Stopped;
                     self.wsl_listener = None;
+                    self.pac_resolver = None;
                     self.test_state = TestState::Idle;
                     self.status_message = "Proxy stopped".to_string();
                 }
@@ -255,13 +262,8 @@ impl WinfoomrustApp {
 
     async fn pac_selected_proxy_for_url(
         url: &str,
-        pac_url: &str,
-        cache_ttl_seconds: u64,
-        stale_ttl_seconds: u64,
+        resolver: &Arc<PacResolver>,
     ) -> Result<PacSelectionInfo, String> {
-        let resolver = PacResolver::shared(pac_url, cache_ttl_seconds, stale_ttl_seconds)
-            .map_err(|e| format!("PAC initialization error: {}", e))?;
-
         let entries = resolver
             .resolve(url)
             .await
@@ -474,6 +476,31 @@ impl WinfoomrustApp {
                 }
             });
         }
+        self.show_pac_state(ui);
+    }
+
+    fn show_pac_state(&self, ui: &mut egui::Ui) {
+        let Some(resolver) = &self.pac_resolver else {
+            return;
+        };
+        let Some(error) = resolver.load_error() else {
+            return;
+        };
+        let colors = Colors::of(ui);
+        if resolver.is_loaded() {
+            ui.colored_label(
+                colors.warning,
+                format!("The PAC file could not be read again, so the previous one is still used. {error}"),
+            );
+        } else {
+            ui.colored_label(
+                colors.error,
+                format!(
+                    "The PAC file is not loaded yet. Trying again every {} s. {error}",
+                    PAC_RETRY_INTERVAL.as_secs()
+                ),
+            );
+        }
     }
 
     fn show_upstream(&mut self, ui: &mut egui::Ui) {
@@ -516,7 +543,28 @@ impl WinfoomrustApp {
                             );
                         });
                         ui.end_row();
+
+                        ui.label("Without proxy");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.proxy_bypass)
+                                .hint_text("<local>, company.local, 10.0.0.0/8")
+                                .desired_width(380.0),
+                        )
+                        .on_hover_text(
+                            "Addresses reached without the proxy, separated by commas.\n\
+                             company.local: this name and its subdomains\n\
+                             *.company.local: only the subdomains\n\
+                             10.0.0.0/8: requests made to an IP address of this network\n\
+                             <local>: names without a dot",
+                        );
+                        ui.end_row();
                     });
+                    if let Some(entry) = bypass::first_invalid(&self.config.proxy_bypass) {
+                        ui.colored_label(
+                            Colors::of(ui).warning,
+                            format!("\"{entry}\" is not a name, an IP address or a network, and is ignored."),
+                        );
+                    }
                 }
                 ProxyType::PAC => {
                     form(ui, "pac", |ui| {
@@ -744,20 +792,14 @@ impl WinfoomrustApp {
     fn start_test(&mut self) {
         self.test_state = TestState::Running;
         let config = self.config.clone();
+        let pac_resolver = self.pac_resolver.clone();
         let test_result = Arc::clone(&self.test_result);
         let ctx = self.egui_ctx.clone();
 
         self.runtime.spawn(async move {
             let url = &config.proxy_test_url;
-            let pac_details = if matches!(config.proxy_type, ProxyType::PAC) {
-                match Self::pac_selected_proxy_for_url(
-                    url,
-                    &config.proxy_pac_file_location,
-                    config.pac_cache_ttl_seconds,
-                    config.pac_stale_ttl_seconds,
-                )
-                .await
-                {
+            let pac_details = if let Some(resolver) = pac_resolver {
+                match Self::pac_selected_proxy_for_url(url, &resolver).await {
                     Ok(pac) => format!(
                         "\nPAC answer for {}: {}, proxy used: {}",
                         pac.query_url,
@@ -1051,6 +1093,13 @@ impl eframe::App for WinfoomrustApp {
                         ui.add(egui::DragValue::new(&mut self.config.pac_stale_ttl_seconds)
                             .speed(1)
                             .range(60..=3600));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("PAC file reload (s, 0 = never):");
+                        ui.add(egui::DragValue::new(&mut self.config.pac_refresh_seconds)
+                            .speed(10)
+                            .range(0..=86400));
                     });
 
                     ui.add_space(5.0);

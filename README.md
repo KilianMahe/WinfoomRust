@@ -4,7 +4,7 @@
 
 HTTP(S) facade proxy in Rust for working with HTTP, SOCKS, and PAC proxies, with a desktop GUI.
 
-Current version: **1.1.0**
+Current version: **1.2.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -15,7 +15,7 @@ Current version: **1.1.0**
 ## Table of Contents
 
 - [Overview](#overview)
-- [What's New in 1.1.0](#whats-new-in-110)
+- [What's New in 1.2.0](#whats-new-in-120)
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
@@ -33,13 +33,11 @@ Current version: **1.1.0**
 WinfoomRust is a reimplementation of [Winfoom](https://github.com/ecovaci/winfoom) in Rust.  
 The application exposes a local proxy (default `127.0.0.1:3129`) and relays requests to an upstream proxy, handling authentication and connectivity scenarios.
 
-## What's New in 1.1.0
+## What's New in 1.2.0
 
-- **`docker push`:** uploads are streamed without a size limit, and `https://` registries work behind an NTLM proxy.
-- **New main window:** all the settings are on one page, with a clear running state.
-- **WSL:** the proxy can also listen on the WSL network, and gives the commands to paste in WSL.
-- **PAC:** each host gets its own answer, and an error page is no longer accepted as a PAC file.
-- **Stop** closes the open connections, and an unreadable `config.toml` is copied instead of lost.
+- **PAC file:** it is read again every hour, and the previous one stays in use if that fails.
+- **Network not ready at launch:** the proxy starts anyway and tries to load the PAC file every 10 seconds.
+- **Without proxy:** in HTTP and SOCKS modes, a list of names, addresses and networks to reach directly.
 
 ## Features
 
@@ -53,6 +51,8 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - Support for local PAC files (`C:\...\proxy.pac`, `file:///...`) and remote ones (`http://...`)
   - Support for standard PAC helpers including temporal ranges (`weekdayRange`, `dateRange`, `timeRange`)
   - Cache with configurable TTL and stale-while-revalidate mechanism
+  - File read again every hour (configurable), and retried when the network is not ready at launch
+- List of addresses reached without the proxy (HTTP and SOCKS modes)
 - HTTP Auth:
   - Manual `BASIC`: supported
   - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests and HTTPS `CONNECT` tunnels
@@ -145,7 +145,24 @@ In `PAC` mode, the application directly evaluates the configured PAC file:
 - **Remote URL:** `http://proxy.company.com/proxy.pac` or `https://...`
 - **Local file:** `C:\Users\...\proxy.pac` or `file:///C:/Users/.../proxy.pac`
 
-Evaluation uses a built-in JavaScript engine (`boa_engine`) that implements all standard PAC functions. The PAC file configured in the application is used directly, independently of system proxy settings.
+Evaluation uses a built-in JavaScript engine (`boa_engine`) that implements all standard PAC functions. The PAC file configured in the application is used directly, independently of system proxy settings, and is downloaded without going through a proxy.
+
+- The file is read again every hour (`pac_refresh_seconds`, `0` to read it only once). If that fails, the previous one stays in use.
+- If the file cannot be loaded when the proxy starts, for example because the network or the VPN is not ready, the application tries again every 10 seconds. Until then, requests get an error and are not sent directly.
+
+### Addresses reached without the proxy
+
+In `HTTP` and `SOCKS` modes, **Without proxy** (`proxy_bypass`) lists the addresses to reach directly, separated by commas. In `PAC` mode, the PAC file decides.
+
+| Entry | Matches |
+|-------|---------|
+| `company.local` | This name and its subdomains |
+| `*.company.local` | Its subdomains only |
+| `<local>` | Names without a dot, such as `intranet` |
+| `192.168.1.5`, `10.0.0.0/8` | Requests made to this IP address or network |
+| `registry.company.local:5000` | This port only |
+
+A name is not resolved to check whether it belongs to a network: list the name too.
 
 ### Use from WSL
 
@@ -176,6 +193,7 @@ Example:
 proxy_type = "HTTP"
 proxy_host = "proxy.company.com"
 proxy_port = 8080
+proxy_bypass = "<local>, company.local, 10.0.0.0/8"
 local_port = 3129
 listen_wsl = false
 
@@ -189,6 +207,7 @@ allow_insecure_basic = false
 proxy_pac_file_location = ""
 pac_cache_ttl_seconds = 300
 pac_stale_ttl_seconds = 900
+pac_refresh_seconds = 3600
 
 socket_timeout = 60
 connect_timeout = 20
@@ -258,6 +277,7 @@ src/
 ├── relay.rs     # HTTP/1 relaying (streamed bodies)
 ├── auth.rs      # HTTP Auth / SSPI
 ├── wsl.rs       # WSL network detection + commands to copy
+├── bypass.rs    # Addresses reached without the proxy
 ├── pac.rs       # Built-in PAC evaluator (boa_engine) + cache
 └── config.rs    # Config loading/saving
 ```
