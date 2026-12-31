@@ -735,7 +735,7 @@ fn pac_is_plain_host_name(_this: &JsValue, args: &[JsValue], context: &mut Conte
     let host = args.get_or_undefined(0)
         .to_string(context)?
         .to_std_string_escaped();
-    Ok(JsValue::Boolean(!host.contains('.')))
+    Ok(JsValue::from(!host.contains('.')))
 }
 
 /// dnsDomainIs(host, domain) — true if host ends with domain
@@ -746,7 +746,7 @@ fn pac_dns_domain_is(_this: &JsValue, args: &[JsValue], context: &mut Context) -
     let domain = args.get_or_undefined(1)
         .to_string(context)?
         .to_std_string_escaped();
-    Ok(JsValue::Boolean(
+    Ok(JsValue::from(
         host.to_ascii_lowercase().ends_with(&domain.to_ascii_lowercase()),
     ))
 }
@@ -761,7 +761,7 @@ fn pac_local_host_or_domain_is(_this: &JsValue, args: &[JsValue], context: &mut 
         .to_string(context)?
         .to_std_string_escaped()
         .to_ascii_lowercase();
-    Ok(JsValue::Boolean(host == hostdom || hostdom.starts_with(&format!("{}.", host))))
+    Ok(JsValue::from(host == hostdom || hostdom.starts_with(&format!("{}.", host))))
 }
 
 /// isResolvable(host) — true if hostname can be resolved via DNS
@@ -773,7 +773,7 @@ fn pac_is_resolvable(_this: &JsValue, args: &[JsValue], context: &mut Context) -
         .to_socket_addrs()
         .map(|mut addrs| addrs.next().is_some())
         .unwrap_or(false);
-    Ok(JsValue::Boolean(resolvable))
+    Ok(JsValue::from(resolvable))
 }
 
 /// isInNet(host, pattern, mask) — true if resolved IP is in the subnet
@@ -800,7 +800,7 @@ fn pac_is_in_net(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         Some((host_bits & mask_bits) == (pattern_bits & mask_bits))
     })();
 
-    Ok(JsValue::Boolean(result.unwrap_or(false)))
+    Ok(JsValue::from(result.unwrap_or(false)))
 }
 
 /// dnsResolve(host) — resolves hostname to IP address
@@ -810,7 +810,7 @@ fn pac_dns_resolve(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
         .to_std_string_escaped();
 
     match resolve_host_to_ipv4(&host) {
-        Some(ip) => Ok(JsValue::String(js_string!(ip.to_string()))),
+        Some(ip) => Ok(JsValue::from(js_string!(ip.to_string()))),
         None => Ok(JsValue::null()),
     }
 }
@@ -818,7 +818,7 @@ fn pac_dns_resolve(_this: &JsValue, args: &[JsValue], context: &mut Context) -> 
 /// myIpAddress() — returns the local IP address
 fn pac_my_ip_address(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
     let ip = get_local_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-    Ok(JsValue::String(js_string!(ip)))
+    Ok(JsValue::from(js_string!(ip)))
 }
 
 /// dnsDomainLevels(host) — returns the number of dots in the hostname
@@ -827,7 +827,7 @@ fn pac_dns_domain_levels(_this: &JsValue, args: &[JsValue], context: &mut Contex
         .to_string(context)?
         .to_std_string_escaped();
     let count = host.chars().filter(|&c| c == '.').count();
-    Ok(JsValue::Integer(count as i32))
+    Ok(JsValue::from(count as i32))
 }
 
 /// shExpMatch(str, shexp) — shell expression match (glob)
@@ -840,25 +840,25 @@ fn pac_sh_exp_match(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
         .to_std_string_escaped();
 
     let matched = sh_exp_match(&s, &pattern);
-    Ok(JsValue::Boolean(matched))
+    Ok(JsValue::from(matched))
 }
 
 /// weekdayRange — simplified, always returns true
 #[allow(dead_code)]
 fn pac_weekday_range(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::Boolean(true))
+    Ok(JsValue::from(true))
 }
 
 /// dateRange — simplified, always returns true
 #[allow(dead_code)]
 fn pac_date_range(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::Boolean(true))
+    Ok(JsValue::from(true))
 }
 
 /// timeRange — simplified, always returns true
 #[allow(dead_code)]
 fn pac_time_range(_this: &JsValue, _args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::Boolean(true))
+    Ok(JsValue::from(true))
 }
 
 /// alert(msg) — logs the message for debugging

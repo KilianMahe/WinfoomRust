@@ -4,7 +4,7 @@
 
 HTTP(S) facade proxy in Rust for working with HTTP, SOCKS, and PAC proxies, with a desktop GUI.
 
-Current version: **1.3.0**
+Current version: **1.4.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -15,7 +15,7 @@ Current version: **1.3.0**
 ## Table of Contents
 
 - [Overview](#overview)
-- [What's New in 1.3.0](#whats-new-in-130)
+- [What's New in 1.4.0](#whats-new-in-140)
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
@@ -33,12 +33,11 @@ Current version: **1.3.0**
 WinfoomRust is a reimplementation of [Winfoom](https://github.com/ecovaci/winfoom) in Rust.  
 The application exposes a local proxy (default `127.0.0.1:3129`) and relays requests to an upstream proxy, handling authentication and connectivity scenarios.
 
-## What's New in 1.3.0
+## What's New in 1.4.0
 
-- **Password:** it is saved encrypted with your Windows account. One already saved in plain text still works, and is encrypted at the first launch.
-- **Start with Windows:** a new option, off by default. Opening the application twice shows the window that is already running.
-- **Failing proxy:** when a PAC file gives several proxies, one that cannot be reached is tried last for a while.
-- **SOCKS:** the username and password can be typed in the window.
+- **Quit:** the notification icon menu now closes the application even when its window is hidden.
+- **Libraries:** all the libraries moved to their current major versions, including the interface (egui) and the PAC engine (boa). Fields and buttons are slightly rounder.
+- **Build:** compiling the project now needs Rust 1.95 or later.
 
 ## Features
 
@@ -82,7 +81,7 @@ To build it yourself, follow the next steps.
 
 ### Prerequisites
 
-- Rust `1.89+`
+- Rust `1.95+`
 - Windows, Linux, or macOS
 - No other dependency on Windows. On Linux, `pkg-config` and the OpenSSL headers (`libssl-dev` on Debian and Ubuntu)
 
@@ -299,11 +298,11 @@ src/
 
 | Component | Crate | Role |
 |-----------|-------|------|
-| GUI | `egui` / `eframe` 0.28 | Desktop graphical interface |
+| GUI | `egui` / `eframe` 0.38 | Desktop graphical interface |
 | Proxy server | `tokio` 1 | Asynchronous networking, HTTP/1 relaying in `relay.rs` |
-| HTTP client | `reqwest` 0.12 | PAC download and connection test |
-| PAC evaluation | `boa_engine` 0.20 | Pure Rust JavaScript engine |
-| Windows Auth | `windows-sys` 0.59 | SSPI (NTLM/Kerberos), DPAPI |
+| HTTP client | `reqwest` 0.13 | PAC download and connection test |
+| PAC evaluation | `boa_engine` 0.22 | Pure Rust JavaScript engine |
+| Windows Auth | `windows-sys` 0.101 | SSPI (NTLM/Kerberos), DPAPI |
 
 ## Roadmap
 

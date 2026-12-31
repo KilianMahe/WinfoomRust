@@ -1,7 +1,8 @@
 [package]
 name = "winfoom-rust"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
+rust-version = "1.95"
 authors = ["Kilian Mahe"]
 description = "Basic Proxy Facade for NTLM, SOCKS and Proxy Auto Config proxies - Rust implementation"
 license = "Apache-2.0"
@@ -12,28 +13,29 @@ path = "src/main.rs"
 
 [dependencies]
 # Interface graphique
-eframe = "0.28"
-egui = "0.28"
+# OpenGL et non wgpu, qui alourdit l'exécutable
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+egui = "0.38"
 
 # Serveur proxy
 tokio = { version = "1.38", features = ["full"] }
 
 # Client HTTP
-reqwest = { version = "0.12", features = ["json", "socks", "native-tls-alpn", "blocking", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "charset", "http2", "native-tls"] }
 tokio-socks = "0.5"
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 
 # Évaluation PAC (moteur JavaScript intégré)
-boa_engine = "0.20"
+boa_engine = { version = "0.22", default-features = false }
 regex = "1"
 
 # Authentification
-base64 = "0.22"
+base64 = "0.23"
 
 # Sérialisation
 serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 
 # Logging
 tracing = "0.1"
@@ -41,17 +43,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
 # Utilitaires
-dirs = "5.0"
+dirs = "7"
 
 # Utilitaires
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2"
 url = "2.5"
 once_cell = "1.19"
 
 # Configuration Windows
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",

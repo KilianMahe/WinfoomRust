@@ -71,7 +71,7 @@ struct PacSelectionInfo {
 
 impl WinfoomrustApp {
     pub fn new(config: Config, config_error: Option<String>, ctx: &egui::Context) -> Self {
-        ctx.style_mut(|style| {
+        ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
             style.spacing.interact_size.y = 26.0;
@@ -755,7 +755,7 @@ impl WinfoomrustApp {
                 .on_hover_text(shell.as_str())
                 .clicked()
             {
-                ui.output_mut(|output| output.copied_text = shell.clone());
+                ui.ctx().copy_text(shell.clone());
                 self.status_message =
                     "Terminal commands copied. Add them to ~/.bashrc to keep them.".to_string();
             }
@@ -764,7 +764,7 @@ impl WinfoomrustApp {
                 .on_hover_text(docker.as_str())
                 .clicked()
             {
-                ui.output_mut(|output| output.copied_text = docker.clone());
+                ui.ctx().copy_text(docker.clone());
                 self.status_message =
                     "Docker commands copied. They configure and restart the Docker service in WSL.".to_string();
             }
@@ -881,8 +881,8 @@ impl Colors {
 
 fn card(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(14.0))
-        .rounding(8.0)
+        .inner_margin(14)
+        .corner_radius(8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(title).size(16.0).strong());
@@ -901,7 +901,8 @@ fn form(ui: &mut egui::Ui, id: &str, rows: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for WinfoomrustApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Also called while the window is hidden, unlike `ui`: the tray needs it.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut restored_from_tray = false;
         let mut exit_requested_from_tray = false;
 
@@ -966,14 +967,18 @@ impl eframe::App for WinfoomrustApp {
         }
         
         self.refresh_wsl(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
 
         // Top menu
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+        egui::Panel::top("top_panel").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Configuration").clicked() {
                         self.show_configuration_window = true;
-                        ui.close_menu();
+                        ui.close();
                     }
 
                     ui.separator();
@@ -989,7 +994,7 @@ impl eframe::App for WinfoomrustApp {
                                 tracing::error!("Config save error: {}", e);
                             }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                     
                     if ui.add_enabled(!self.controls_locked(), egui::Button::new("Reload configuration")).clicked() {
@@ -1005,7 +1010,7 @@ impl eframe::App for WinfoomrustApp {
                                 self.status_message = format!("Error: {}", e);
                             }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                     
                     ui.separator();
@@ -1026,7 +1031,7 @@ impl eframe::App for WinfoomrustApp {
                                 tracing::error!("{}", e);
                             }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
 
                     if ui.button("Open config folder").clicked() {
@@ -1039,29 +1044,29 @@ impl eframe::App for WinfoomrustApp {
                                 tracing::error!("{}", e);
                             }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
 
                     if ui.button("About").clicked() {
                         self.show_about_window = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             });
         });
 
         // Bottom status bar: must come before the central panel, which takes the rest
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.add(egui::Label::new(egui::RichText::new(&self.status_message).weak()).truncate());
         });
 
-        egui::TopBottomPanel::top("state_panel")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
-            .show(ctx, |ui| self.show_state(ui));
+        egui::Panel::top("state_panel")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ui, |ui| self.show_state(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     card(ui, "Company proxy", |ui| self.show_upstream(ui));
                     card(ui, "Use it from WSL", |ui| self.show_wsl(ui));
