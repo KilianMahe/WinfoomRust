@@ -1,13 +1,15 @@
 // Graphical interface with egui
 use crate::config::{Config, ProxyType, HttpAuthProtocol};
 use crate::pac::PacResolver;
-use crate::proxy::ProxyServer;
+use crate::proxy::{ProxyServer, WslListener, WslStatus};
 use crate::tray::{TrayController, TrayEvent};
+use crate::wsl::{self, WslNetwork};
 use eframe::egui;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,7 +21,7 @@ enum ProxyRunState {
 }
 
 enum ProxyLifecycleEvent {
-    Started,
+    Started(Arc<WslListener>),
     StartFailed(String),
     Stopped,
 }
@@ -28,13 +30,12 @@ pub struct WinfoomrustApp {
     config: Config,
     proxy_server: Arc<TokioMutex<Option<ProxyServer>>>,
     run_state: ProxyRunState,
-    is_running: bool,
     status_message: String,
     error_message: Arc<Mutex<String>>,
     show_password: bool,
     runtime: tokio::runtime::Runtime,
     initialized: bool,
-    test_result: Arc<Mutex<Option<String>>>,
+    test_result: Arc<Mutex<Option<Result<String, String>>>>,
     proxy_lifecycle_tx: Sender<ProxyLifecycleEvent>,
     proxy_lifecycle_rx: Receiver<ProxyLifecycleEvent>,
     _tray_controller: Option<TrayController>,
@@ -43,6 +44,17 @@ pub struct WinfoomrustApp {
     allow_exit: bool,
     show_configuration_window: bool,
     show_about_window: bool,
+    egui_ctx: egui::Context,
+    test_state: TestState,
+    wsl_listener: Option<Arc<WslListener>>,
+    wsl_network: WslNetwork,
+    wsl_checked_at: Instant,
+}
+
+enum TestState {
+    Idle,
+    Running,
+    Done(Result<String, String>),
 }
 
 struct PacSelectionInfo {
@@ -52,15 +64,20 @@ struct PacSelectionInfo {
 }
 
 impl WinfoomrustApp {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, config_error: Option<String>, ctx: &egui::Context) -> Self {
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            style.spacing.interact_size.y = 26.0;
+        });
+
         let (proxy_lifecycle_tx, proxy_lifecycle_rx) = mpsc::channel();
         Self {
             config,
             proxy_server: Arc::new(TokioMutex::new(None)),
             run_state: ProxyRunState::Stopped,
-            is_running: false,
             status_message: "Proxy stopped".to_string(),
-            error_message: Arc::new(Mutex::new(String::new())),
+            error_message: Arc::new(Mutex::new(config_error.unwrap_or_default())),
             show_password: false,
             runtime: tokio::runtime::Runtime::new().unwrap(),
             initialized: false,
@@ -73,6 +90,11 @@ impl WinfoomrustApp {
             allow_exit: false,
             show_configuration_window: false,
             show_about_window: false,
+            egui_ctx: ctx.clone(),
+            test_state: TestState::Idle,
+            wsl_listener: None,
+            wsl_network: wsl::detect(),
+            wsl_checked_at: Instant::now(),
         }
     }
 
@@ -85,6 +107,7 @@ impl WinfoomrustApp {
         let proxy_server = Arc::clone(&self.proxy_server);
         let error_msg = Arc::clone(&self.error_message);
         let lifecycle_tx = self.proxy_lifecycle_tx.clone();
+        let ctx = self.egui_ctx.clone();
 
         self.run_state = ProxyRunState::Starting;
         self.status_message = format!("Starting proxy on port {}...", self.config.local_port);
@@ -113,25 +136,17 @@ impl WinfoomrustApp {
                     *err = error_str;
                     let _ = lifecycle_tx
                         .send(ProxyLifecycleEvent::StartFailed("Proxy failed to start".to_string()));
+                    ctx.request_repaint();
                     return; // Don't mark as running if it fails
                 }
             }
             
+            let wsl_listener = server.wsl_listener();
             let mut proxy_guard = proxy_server.lock().await;
             *proxy_guard = Some(server);
-            let _ = lifecycle_tx.send(ProxyLifecycleEvent::Started);
+            let _ = lifecycle_tx.send(ProxyLifecycleEvent::Started(wsl_listener));
+            ctx.request_repaint();
         });
-        
-        self.run_state = ProxyRunState::Starting;
-        if self.auth_mode_has_known_limitations() {
-            self.status_message = format!(
-                "Proxy started on port {} — auth configuration not supported",
-                self.config.local_port
-            );
-            tracing::warn!("Unsupported auth mode detected");
-        } else {
-            self.status_message = format!("Proxy started on port {}", self.config.local_port);
-        }
     }
 
     fn stop_proxy(&mut self) {
@@ -141,6 +156,7 @@ impl WinfoomrustApp {
 
         let proxy_server = Arc::clone(&self.proxy_server);
         let lifecycle_tx = self.proxy_lifecycle_tx.clone();
+        let ctx = self.egui_ctx.clone();
 
         self.run_state = ProxyRunState::Stopping;
         self.status_message = "Stopping proxy...".to_string();
@@ -152,6 +168,7 @@ impl WinfoomrustApp {
             }
             *proxy_guard = None;
             let _ = lifecycle_tx.send(ProxyLifecycleEvent::Stopped);
+            ctx.request_repaint();
         });
     }
 
@@ -170,7 +187,6 @@ impl WinfoomrustApp {
         });
 
         self.run_state = ProxyRunState::Stopped;
-        self.is_running = false;
         self.status_message = "Proxy stopped".to_string();
     }
 
@@ -184,41 +200,26 @@ impl WinfoomrustApp {
         self.run_state != ProxyRunState::Stopped
     }
 
-    fn auth_mode_has_known_limitations(&self) -> bool {
-        self.config.http_auth_enabled
-            && ((self.config.use_current_credentials
-                && matches!(
-                    self.config.http_auth_protocol,
-                    HttpAuthProtocol::NTLM | HttpAuthProtocol::KERBEROS
-                ))
-                || (!self.config.use_current_credentials
-                    && matches!(self.config.http_auth_protocol, HttpAuthProtocol::BASIC)))
-    }
-
     fn sync_proxy_status_from_events(&mut self) {
         while let Ok(event) = self.proxy_lifecycle_rx.try_recv() {
             match event {
-                ProxyLifecycleEvent::Started => {
+                ProxyLifecycleEvent::Started(wsl_listener) => {
                     self.run_state = ProxyRunState::Running;
-                    self.is_running = true;
-                    if self.auth_mode_has_known_limitations() {
-                        self.status_message = format!(
-                            "Proxy started on port {} (HTTPS CONNECT auth limits apply)",
-                            self.config.local_port
-                        );
-                    } else {
-                        self.status_message =
-                            format!("Proxy started on port {}", self.config.local_port);
-                    }
+                    self.wsl_listener = Some(wsl_listener);
+                    self.test_state = TestState::Idle;
+                    self.status_message =
+                        format!("Proxy started on port {}", self.config.local_port);
                 }
                 ProxyLifecycleEvent::StartFailed(message) => {
                     self.run_state = ProxyRunState::Stopped;
-                    self.is_running = false;
+                    self.wsl_listener = None;
+                    self.test_state = TestState::Idle;
                     self.status_message = message;
                 }
                 ProxyLifecycleEvent::Stopped => {
                     self.run_state = ProxyRunState::Stopped;
-                    self.is_running = false;
+                    self.wsl_listener = None;
+                    self.test_state = TestState::Idle;
                     self.status_message = "Proxy stopped".to_string();
                 }
             }
@@ -233,7 +234,7 @@ impl WinfoomrustApp {
         // Create an HTTP client that uses the local proxy
         let proxy_url = format!("http://127.0.0.1:{}", local_port);
         let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(&proxy_url).map_err(|e| format!("Proxy error: {}", e))?)
+            .proxy(reqwest::Proxy::all(&proxy_url).map_err(|e| format!("Proxy error: {}", e))?)
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| format!("Client creation error: {}", e))?;
@@ -409,6 +410,425 @@ impl WinfoomrustApp {
         Ok(())
     }
 
+    /// WSL can start or stop at any time, so look again from time to time.
+    fn refresh_wsl(&mut self, ctx: &egui::Context) {
+        const INTERVAL: Duration = Duration::from_secs(3);
+        if self.wsl_checked_at.elapsed() >= INTERVAL {
+            self.wsl_network = wsl::detect();
+            self.wsl_checked_at = Instant::now();
+        }
+        ctx.request_repaint_after(INTERVAL);
+    }
+
+    fn show_state(&mut self, ui: &mut egui::Ui) {
+        let colors = Colors::of(ui);
+        let (title, color) = match self.run_state {
+            ProxyRunState::Stopped => ("Stopped", colors.muted),
+            ProxyRunState::Starting => ("Starting...", colors.warning),
+            ProxyRunState::Running => ("Running", colors.success),
+            ProxyRunState::Stopping => ("Stopping...", colors.warning),
+        };
+        let running = self.run_state == ProxyRunState::Running;
+
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 6.0, color);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new(title).size(20.0).strong());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Local address 127.0.0.1, port").weak());
+                    ui.add_enabled(
+                        !self.controls_locked(),
+                        egui::DragValue::new(&mut self.config.local_port).speed(1).range(1024..=65535),
+                    );
+                });
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = egui::Button::new(
+                    egui::RichText::new(if running { "Stop" } else { "Start" })
+                        .size(16.0)
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(if running { colors.stop_fill } else { colors.start_fill })
+                .min_size(egui::vec2(120.0, 38.0));
+                let settled = matches!(self.run_state, ProxyRunState::Running | ProxyRunState::Stopped);
+                if ui.add_enabled(settled, button).clicked() {
+                    if running {
+                        self.stop_proxy();
+                    } else {
+                        self.start_proxy();
+                    }
+                }
+            });
+        });
+
+        let error = self.error_message.lock().unwrap().clone();
+        if !error.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(colors.error, error);
+                if ui.small_button("Dismiss").clicked() {
+                    self.error_message.lock().unwrap().clear();
+                }
+            });
+        }
+    }
+
+    fn show_upstream(&mut self, ui: &mut egui::Ui) {
+        if self.controls_locked() {
+            ui.label(egui::RichText::new("Stop the proxy to change these settings.").weak());
+        }
+
+        ui.add_enabled_ui(!self.controls_locked(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let current = std::mem::discriminant(&self.config.proxy_type);
+                for (kind, label) in [
+                    (ProxyType::HTTP, "HTTP"),
+                    (ProxyType::PAC, "PAC file"),
+                    (ProxyType::SOCKS5, "SOCKS5"),
+                    (ProxyType::SOCKS4, "SOCKS4"),
+                    (ProxyType::DIRECT, "None (direct)"),
+                ] {
+                    let selected = std::mem::discriminant(&kind) == current;
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.config.proxy_type = kind;
+                    }
+                }
+            });
+
+            match self.config.proxy_type {
+                ProxyType::HTTP | ProxyType::SOCKS4 | ProxyType::SOCKS5 => {
+                    form(ui, "upstream", |ui| {
+                        ui.label("Address");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.proxy_host)
+                                    .hint_text("proxy.company.com")
+                                    .desired_width(260.0),
+                            );
+                            ui.label("Port");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.proxy_port)
+                                    .speed(1)
+                                    .range(1..=65535),
+                            );
+                        });
+                        ui.end_row();
+                    });
+                }
+                ProxyType::PAC => {
+                    form(ui, "pac", |ui| {
+                        ui.label("File or URL");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.proxy_pac_file_location)
+                                .hint_text("http://proxy.company.com/proxy.pac")
+                                .desired_width(380.0),
+                        );
+                        ui.end_row();
+                    });
+                }
+                ProxyType::DIRECT => {
+                    ui.label("Requests go straight to their destination.");
+                }
+            }
+
+            // A PAC file usually leads to HTTP proxies, which use the same settings
+            if matches!(self.config.proxy_type, ProxyType::HTTP | ProxyType::PAC) {
+                self.show_authentication(ui);
+            }
+        });
+    }
+
+    fn show_authentication(&mut self, ui: &mut egui::Ui) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AuthChoice {
+            None,
+            WindowsNtlm,
+            WindowsKerberos,
+            Basic,
+        }
+
+        let current = if !self.config.http_auth_enabled {
+            AuthChoice::None
+        } else if !self.config.use_current_credentials {
+            AuthChoice::Basic
+        } else if self.config.http_auth_protocol == HttpAuthProtocol::KERBEROS {
+            AuthChoice::WindowsKerberos
+        } else {
+            AuthChoice::WindowsNtlm
+        };
+        let mut selected = current;
+
+        form(ui, "authentication", |ui| {
+            ui.label("Sign-in");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut selected, AuthChoice::None, "None");
+                if cfg!(windows) {
+                    ui.selectable_value(&mut selected, AuthChoice::WindowsNtlm, "Windows session (NTLM)");
+                    ui.selectable_value(
+                        &mut selected,
+                        AuthChoice::WindowsKerberos,
+                        "Windows session (Kerberos)",
+                    );
+                }
+                ui.selectable_value(&mut selected, AuthChoice::Basic, "Password (BASIC)");
+            });
+            ui.end_row();
+
+            if selected == AuthChoice::Basic {
+                ui.label("Username");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.proxy_username).desired_width(260.0),
+                );
+                ui.end_row();
+
+                ui.label("Password");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.proxy_password)
+                            .password(!self.show_password)
+                            .desired_width(260.0),
+                    );
+                    ui.toggle_value(&mut self.show_password, "Show");
+                });
+                ui.end_row();
+            }
+        });
+
+        if selected != current {
+            let config = &mut self.config;
+            config.http_auth_enabled = selected != AuthChoice::None;
+            config.use_current_credentials =
+                matches!(selected, AuthChoice::WindowsNtlm | AuthChoice::WindowsKerberos);
+            config.http_auth_protocol = match selected {
+                AuthChoice::Basic => HttpAuthProtocol::BASIC,
+                AuthChoice::WindowsKerberos => HttpAuthProtocol::KERBEROS,
+                AuthChoice::WindowsNtlm | AuthChoice::None => HttpAuthProtocol::NTLM,
+            };
+            if selected == AuthChoice::None {
+                // Saved credentials would switch authentication on again at the next start
+                config.proxy_username.clear();
+                config.proxy_password.clear();
+            }
+        }
+
+        if selected == AuthChoice::Basic {
+            ui.checkbox(
+                &mut self.config.allow_insecure_basic,
+                "Send the password to a proxy that does not use HTTPS",
+            );
+            let warning = Colors::of(ui).warning;
+            if !self.config.allow_insecure_basic {
+                ui.colored_label(warning, "Tick this box if your company proxy does not use HTTPS, which is the usual case.");
+            }
+            ui.colored_label(warning, "The password is saved in plain text in config.toml.");
+        }
+    }
+
+    fn show_wsl(&mut self, ui: &mut egui::Ui) {
+        let colors = Colors::of(ui);
+        let mirrored = self.wsl_network == WslNetwork::Mirrored;
+
+        if !mirrored {
+            let checkbox = ui
+                .checkbox(&mut self.config.listen_wsl, "Also listen on the WSL network")
+                .on_hover_text("Opens the port on the WSL network only, not on the local network.");
+            if checkbox.changed() {
+                if let Some(listener) = &self.wsl_listener {
+                    listener.set_enabled(self.config.listen_wsl);
+                    if let Err(e) = self.config.save() {
+                        tracing::warn!("Configuration save error: {}", e);
+                    }
+                }
+            }
+        }
+
+        let running = self.run_state == ProxyRunState::Running;
+        let port = self.config.local_port;
+        let wsl_status = self.wsl_listener.as_ref().map(|listener| listener.status());
+        let (color, text) = if !running {
+            (colors.muted, "Start the proxy to use it from WSL.".to_string())
+        } else if mirrored {
+            (colors.success, format!("WSL can use 127.0.0.1:{port} (mirrored network)."))
+        } else if !self.config.listen_wsl {
+            (colors.muted, "Only needed if WSL cannot already reach the proxy (default NAT network).".to_string())
+        } else {
+            match wsl_status {
+                Some(WslStatus::Listening(address)) => {
+                    (colors.success, format!("Listening for WSL on {address}."))
+                }
+                Some(WslStatus::Failed(e)) => {
+                    (colors.error, format!("Unable to listen for WSL on {e}"))
+                }
+                _ => (colors.warning, "Waiting for WSL to start.".to_string()),
+            }
+        };
+        ui.colored_label(color, text);
+
+        if !mirrored && !self.config.listen_wsl {
+            return;
+        }
+
+        let shell = wsl::shell_commands(self.wsl_network, port);
+        let docker = wsl::docker_commands(self.wsl_network, port);
+        ui.label("Copy these commands, then paste them in a WSL terminal:");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Copy for the terminal")
+                .on_hover_text(shell.as_str())
+                .clicked()
+            {
+                ui.output_mut(|output| output.copied_text = shell.clone());
+                self.status_message =
+                    "Terminal commands copied. Add them to ~/.bashrc to keep them.".to_string();
+            }
+            if ui
+                .button("Copy for Docker (pull and push)")
+                .on_hover_text(docker.as_str())
+                .clicked()
+            {
+                ui.output_mut(|output| output.copied_text = docker.clone());
+                self.status_message =
+                    "Docker commands copied. They configure and restart the Docker service in WSL.".to_string();
+            }
+        });
+        egui::CollapsingHeader::new("Show the commands").show(ui, |ui| {
+            for (title, commands) in [("Terminal", &shell), ("Docker Engine installed in WSL", &docker)] {
+                ui.label(title);
+                ui.add(
+                    egui::TextEdit::multiline(&mut commands.as_str())
+                        .code_editor()
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            ui.label("The Docker commands are not for Docker Desktop, which has its own proxy settings.");
+            if !mirrored {
+                ui.label("If WSL gets no answer, allow WinfoomRust in the Windows firewall.");
+            }
+        });
+    }
+
+    fn show_test(&mut self, ui: &mut egui::Ui) {
+        let running = self.run_state == ProxyRunState::Running;
+        let testing = matches!(self.test_state, TestState::Running);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.proxy_test_url).desired_width(320.0),
+            );
+            let button = ui
+                .add_enabled(running && !testing, egui::Button::new("Test"))
+                .on_disabled_hover_text("Start the proxy first.");
+            if button.clicked() {
+                self.start_test();
+            }
+            if testing {
+                ui.spinner();
+            }
+        });
+
+        let colors = Colors::of(ui);
+        match &self.test_state {
+            TestState::Done(Ok(message)) => {
+                ui.colored_label(colors.success, message);
+            }
+            TestState::Done(Err(message)) => {
+                ui.colored_label(colors.error, message);
+            }
+            TestState::Idle | TestState::Running => {}
+        }
+    }
+
+    fn start_test(&mut self) {
+        self.test_state = TestState::Running;
+        let config = self.config.clone();
+        let test_result = Arc::clone(&self.test_result);
+        let ctx = self.egui_ctx.clone();
+
+        self.runtime.spawn(async move {
+            let url = &config.proxy_test_url;
+            let pac_details = if matches!(config.proxy_type, ProxyType::PAC) {
+                match Self::pac_selected_proxy_for_url(
+                    url,
+                    &config.proxy_pac_file_location,
+                    config.pac_cache_ttl_seconds,
+                    config.pac_stale_ttl_seconds,
+                )
+                .await
+                {
+                    Ok(pac) => format!(
+                        "\nPAC answer for {}: {}, proxy used: {}",
+                        pac.query_url,
+                        Self::format_pac_raw_entries(&pac.raw_entries),
+                        pac.selected_proxy
+                    ),
+                    Err(e) => format!("\nPAC file: {}", e),
+                }
+            } else {
+                String::new()
+            };
+
+            let result = match Self::test_connection(url, config.local_port).await {
+                Ok(info) => Ok(format!("Connection successful. {}{}", info, pac_details)),
+                Err(e) => Err(format!("Connection failed. {}{}", e, pac_details)),
+            };
+            match &result {
+                Ok(message) => tracing::info!("{}", message),
+                Err(message) => tracing::error!("{}", message),
+            }
+            *test_result.lock().unwrap() = Some(result);
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// Colors that stay readable on both the light and the dark theme.
+struct Colors {
+    success: egui::Color32,
+    warning: egui::Color32,
+    error: egui::Color32,
+    muted: egui::Color32,
+    start_fill: egui::Color32,
+    stop_fill: egui::Color32,
+}
+
+impl Colors {
+    fn of(ui: &egui::Ui) -> Self {
+        let rgb = egui::Color32::from_rgb;
+        let dark = ui.visuals().dark_mode;
+        let pick = |on_dark, on_light| if dark { on_dark } else { on_light };
+        Colors {
+            success: pick(rgb(95, 200, 125), rgb(20, 120, 55)),
+            warning: pick(rgb(235, 180, 80), rgb(145, 85, 0)),
+            error: pick(rgb(245, 120, 110), rgb(180, 35, 30)),
+            muted: pick(rgb(150, 150, 150), rgb(100, 100, 100)),
+            start_fill: rgb(30, 125, 65),
+            stop_fill: rgb(175, 50, 45),
+        }
+    }
+}
+
+fn card(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(14.0))
+        .rounding(8.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(16.0).strong());
+            content(ui);
+        });
+    ui.add_space(6.0);
+}
+
+/// Two aligned columns: labels, then fields.
+fn form(ui: &mut egui::Ui, id: &str, rows: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .min_col_width(80.0)
+        .spacing([12.0, 8.0])
+        .show(ui, rows);
 }
 
 impl eframe::App for WinfoomrustApp {
@@ -473,14 +893,11 @@ impl eframe::App for WinfoomrustApp {
         
         // Check if test has a result to display
         if let Some(result) = self.test_result.lock().unwrap().take() {
-            self.status_message = result;
+            self.test_state = TestState::Done(result);
         }
         
-        // Check if there's an error message to display
-        let error_display = {
-            let err = self.error_message.lock().unwrap();
-            err.clone()
-        };
+        self.refresh_wsl(ctx);
+
         // Top menu
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -506,7 +923,7 @@ impl eframe::App for WinfoomrustApp {
                         ui.close_menu();
                     }
                     
-                    if ui.button("Reload configuration").clicked() {
+                    if ui.add_enabled(!self.controls_locked(), egui::Button::new("Reload configuration")).clicked() {
                         match Config::load() {
                             Ok(config) => {
                                 self.config = config;
@@ -561,401 +978,24 @@ impl eframe::App for WinfoomrustApp {
             });
         });
 
-        // Side panel for controls
-        let screen_width = ctx.input(|i| i.screen_rect().width());
-        let side_default_width = (screen_width * 0.30).clamp(220.0, 360.0);
-        let side_max_width = (screen_width * 0.55).clamp(300.0, 520.0);
-
-        egui::SidePanel::left("control_panel")
-            .resizable(true)
-            .default_width(side_default_width)
-            .min_width(200.0)
-            .max_width(side_max_width)
-            .show(ctx, |ui| {
-                ui.heading("Controls");
-                ui.separator();
-
-                // Start/Stop button + Local port
-                ui.horizontal(|ui| {
-                    let button_text = if self.run_state == ProxyRunState::Running {
-                        egui::RichText::new("⏹ Stop proxy").size(16.0)
-                    } else {
-                        egui::RichText::new("▶ Start proxy").size(16.0)
-                    };
-                    let button = egui::Button::new(button_text)
-                        .min_size(egui::vec2(130.0, 32.0));
-                    let button_enabled = !matches!(
-                        self.run_state,
-                        ProxyRunState::Starting | ProxyRunState::Stopping
-                    );
-                    if ui.add_enabled(button_enabled, button).clicked() {
-                        if self.run_state == ProxyRunState::Running {
-                            self.stop_proxy();
-                        } else {
-                            self.start_proxy();
-                        }
-                    }
-
-                    ui.add_space(10.0);
-
-                    ui.add_enabled_ui(!self.controls_locked(), |ui| {
-                        ui.label("Port:");
-                        ui.add(egui::DragValue::new(&mut self.config.local_port)
-                            .speed(1)
-                            .range(1024..=65535));
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Status and Proxy type
-                ui.group(|ui| {
-                    ui.label("Status:");
-                    ui.colored_label(
-                        if self.run_state == ProxyRunState::Running { 
-                            egui::Color32::GREEN 
-                        } else { 
-                            egui::Color32::RED 
-                        },
-                        if self.is_running { "● Active" } else { "● Inactive" }
-                    );
-                    
-                    // Display errors if any
-                    if !error_display.is_empty() {
-                        ui.add_space(8.0);
-                        ui.colored_label(
-                            egui::Color32::RED,
-                            format!("[WARNING] {}", error_display)
-                        );
-                        if ui.button("Clear error").clicked() {
-                            let mut err = self.error_message.lock().unwrap();
-                            err.clear();
-                        }
-                    }
-                    
-                    ui.add_space(5.0);
-                    
-                    ui.label("Current proxy type:");
-                    let proxy_type_str = match self.config.proxy_type {
-                        ProxyType::HTTP => "HTTP",
-                        ProxyType::SOCKS4 => "SOCKS4",
-                        ProxyType::SOCKS5 => "SOCKS5",
-                        ProxyType::PAC => "PAC",
-                        ProxyType::DIRECT => "DIRECT",
-                    };
-                    ui.label(egui::RichText::new(proxy_type_str).color(egui::Color32::YELLOW));
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(5.0);
-
-                // Test URL
-                ui.heading("Test proxy connection");
-                ui.separator();
-                ui.label("Test URL:");
-                ui.add_sized([ui.available_width().min(220.0), 20.0], egui::TextEdit::singleline(&mut self.config.proxy_test_url));
-
-                ui.add_space(10.0);
-
-                // Test button
-                if ui.button("Test connection").clicked() {
-                    self.status_message = "Testing...".to_string();
-                    let test_url = self.config.proxy_test_url.clone();
-                    let local_port = self.config.local_port;
-                    let proxy_type = self.config.proxy_type.clone();
-                    let pac_url = self.config.proxy_pac_file_location.clone();
-                    let pac_cache_ttl_seconds = self.config.pac_cache_ttl_seconds;
-                    let pac_stale_ttl_seconds = self.config.pac_stale_ttl_seconds;
-                    let test_result = Arc::clone(&self.test_result);
-                    
-                    self.runtime.spawn(async move {
-                        let pac_selection_info = if matches!(proxy_type, ProxyType::PAC) {
-                            match Self::pac_selected_proxy_for_url(
-                                &test_url,
-                                &pac_url,
-                                pac_cache_ttl_seconds,
-                                pac_stale_ttl_seconds,
-                            )
-                            .await
-                            {
-                                Ok(info) => Some(info),
-                                Err(e) => Some(PacSelectionInfo {
-                                    query_url: test_url.clone(),
-                                    selected_proxy: format!("unavailable ({})", e),
-                                    raw_entries: Vec::new(),
-                                }),
-                            }
-                        } else {
-                            None
-                        };
-
-                        match Self::test_connection(&test_url, local_port).await {
-                            Ok(info) => {
-                                let msg = if let Some(pac) = pac_selection_info {
-                                    let raw = Self::format_pac_raw_entries(&pac.raw_entries);
-                                    format!(
-                                        "✓ Connection successful: {} | URL sent to PAC: {} | Raw PAC: {} | Selected PAC proxy: {}",
-                                        info,
-                                        pac.query_url,
-                                        raw,
-                                        pac.selected_proxy
-                                    )
-                                } else {
-                                    format!("✓ Connection successful: {}", info)
-                                };
-                                tracing::info!("{}", msg);
-                                let mut result = test_result.lock().unwrap();
-                                *result = Some(msg);
-                            }
-                            Err(e) => {
-                                let msg = if let Some(pac) = pac_selection_info {
-                                    let raw = Self::format_pac_raw_entries(&pac.raw_entries);
-                                    format!(
-                                        "✗ Error: {} | URL sent to PAC: {} | Raw PAC: {} | Selected PAC proxy: {}",
-                                        e,
-                                        pac.query_url,
-                                        raw,
-                                        pac.selected_proxy
-                                    )
-                                } else {
-                                    format!("✗ Error: {}", e)
-                                };
-                                tracing::error!("{}", msg);
-                                let mut result = test_result.lock().unwrap();
-                                *result = Some(msg);
-                            }
-                        }
-                    });
-                }
-            });
-
-        // Central panel for configuration
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Proxy Configuration");
-            ui.separator();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(10.0);
-
-                // Proxy type
-                ui.add_enabled_ui(!self.controls_locked(), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Proxy type:");
-                        ui.add_space(20.0);
-                        
-                        if ui.selectable_label(
-                            matches!(self.config.proxy_type, ProxyType::HTTP), 
-                            "HTTP"
-                        ).clicked() {
-                            self.config.proxy_type = ProxyType::HTTP;
-                        }
-                        
-                        if ui.selectable_label(
-                            matches!(self.config.proxy_type, ProxyType::SOCKS4), 
-                            "SOCKS4"
-                        ).clicked() {
-                            self.config.proxy_type = ProxyType::SOCKS4;
-                        }
-                        
-                        if ui.selectable_label(
-                            matches!(self.config.proxy_type, ProxyType::SOCKS5), 
-                            "SOCKS5"
-                        ).clicked() {
-                            self.config.proxy_type = ProxyType::SOCKS5;
-                        }
-                        
-                        if ui.selectable_label(
-                            matches!(self.config.proxy_type, ProxyType::PAC), 
-                            "PAC"
-                        ).clicked() {
-                            self.config.proxy_type = ProxyType::PAC;
-                        }
-                        
-                        if ui.selectable_label(
-                            matches!(self.config.proxy_type, ProxyType::DIRECT), 
-                            "DIRECT"
-                        ).clicked() {
-                            self.config.proxy_type = ProxyType::DIRECT;
-                        }
-                    });
-
-                    ui.add_space(15.0);
-
-                    // Configuration by type
-                    match self.config.proxy_type {
-                        ProxyType::HTTP | ProxyType::SOCKS4 | ProxyType::SOCKS5 => {
-                            ui.group(|ui| {
-                                ui.label("Upstream proxy configuration:");
-                                
-                                ui.add_space(5.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Host:");
-                                    ui.text_edit_singleline(&mut self.config.proxy_host);
-                                });
-                                
-                                ui.horizontal(|ui| {
-                                    ui.label("Port:");
-                                    ui.add(egui::DragValue::new(&mut self.config.proxy_port)
-                                        .speed(1)
-                                        .range(1..=65535));
-                                });
-                            });
-
-                            ui.add_space(10.0);
-
-                            // Authentication
-                            if matches!(self.config.proxy_type, ProxyType::HTTP) {
-                                ui.group(|ui| {
-                                    ui.label("Authentication:");
-                                    
-                                    #[derive(Clone, Copy, PartialEq, Eq)]
-                                    enum AuthChoice {
-                                        WindowsNtlm,
-                                        WindowsKerberos,
-                                        Basic,
-                                    }
-
-                                    if ui.checkbox(&mut self.config.http_auth_enabled, "Enable authentication").changed() {
-                                        if !self.config.http_auth_enabled {
-                                            self.config.use_current_credentials = false;
-                                            self.config.proxy_username.clear();
-                                            self.config.proxy_password.clear();
-                                        } else {
-                                            if cfg!(windows) {
-                                                self.config.use_current_credentials = true;
-                                                self.config.http_auth_protocol = HttpAuthProtocol::NTLM;
-                                            } else {
-                                                self.config.use_current_credentials = false;
-                                                self.config.http_auth_protocol = HttpAuthProtocol::BASIC;
-                                            }
-                                        }
-                                    }
-
-                                    if self.config.http_auth_enabled {
-                                        ui.add_space(5.0);
-
-                                        let mut selected = if self.config.use_current_credentials {
-                                            match self.config.http_auth_protocol {
-                                                HttpAuthProtocol::KERBEROS => AuthChoice::WindowsKerberos,
-                                                _ => AuthChoice::WindowsNtlm,
-                                            }
-                                        } else {
-                                            AuthChoice::Basic
-                                        };
-
-                                        ui.horizontal(|ui| {
-                                            ui.label("Mode:");
-                                            #[cfg(windows)]
-                                            {
-                                                ui.selectable_value(&mut selected, AuthChoice::WindowsNtlm, "Windows (NTLM)");
-                                                ui.selectable_value(&mut selected, AuthChoice::WindowsKerberos, "Windows (Kerberos)");
-                                            }
-                                            ui.selectable_value(&mut selected, AuthChoice::Basic, "BASIC");
-                                        });
-
-                                        match selected {
-                                            AuthChoice::WindowsNtlm => {
-                                                self.config.http_auth_enabled = true;
-                                                self.config.use_current_credentials = true;
-                                                self.config.http_auth_protocol = HttpAuthProtocol::NTLM;
-                                            }
-                                            AuthChoice::WindowsKerberos => {
-                                                self.config.http_auth_enabled = true;
-                                                self.config.use_current_credentials = true;
-                                                self.config.http_auth_protocol = HttpAuthProtocol::KERBEROS;
-                                            }
-                                            AuthChoice::Basic => {
-                                                self.config.http_auth_enabled = true;
-                                                self.config.use_current_credentials = false;
-                                                self.config.http_auth_protocol = HttpAuthProtocol::BASIC;
-                                            }
-                                        }
-
-                                        if !self.config.use_current_credentials {
-                                            ui.add_space(5.0);
-
-                                            ui.horizontal(|ui| {
-                                                ui.label("Username:");
-                                                ui.text_edit_singleline(&mut self.config.proxy_username);
-                                            });
-
-                                            ui.horizontal(|ui| {
-                                                ui.label("Password:");
-                                                if self.show_password {
-                                                    ui.text_edit_singleline(&mut self.config.proxy_password);
-                                                } else {
-                                                    ui.add(egui::TextEdit::singleline(&mut self.config.proxy_password)
-                                                        .password(true));
-                                                }
-                                                if ui.button(if self.show_password { "🙈" } else { "👁" }).clicked() {
-                                                    self.show_password = !self.show_password;
-                                                }
-                                            });
-
-                                            if matches!(self.config.http_auth_protocol, HttpAuthProtocol::BASIC) {
-                                                ui.add_space(5.0);
-                                                ui.checkbox(
-                                                    &mut self.config.allow_insecure_basic,
-                                                    "Allow BASIC over unencrypted proxy (unsafe)",
-                                                );
-                                            }
-
-                                            ui.add_space(5.0);
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(240, 180, 60),
-                                                "Password is saved in plain text in config.toml.",
-                                            );
-                                        }
-
-                                        if self.config.use_current_credentials
-                                            && matches!(
-                                                self.config.http_auth_protocol,
-                                                HttpAuthProtocol::NTLM | HttpAuthProtocol::KERBEROS
-                                            )
-                                        {
-                                            ui.add_space(5.0);
-                                            ui.colored_label(
-                                                egui::Color32::from_rgb(240, 180, 60),
-                                                "NTLM/Kerberos works for forwarded HTTP requests. HTTPS CONNECT tunnels are not yet supported.",
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        ProxyType::PAC => {
-                            ui.group(|ui| {
-                                ui.label("PAC Configuration:");
-                                
-                                ui.add_space(5.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("PAC File/URL:");
-                                    ui.text_edit_singleline(&mut self.config.proxy_pac_file_location);
-                                });
-                                
-                                ui.add_space(5.0);
-                                ui.label("💡 Can be a local path or an HTTP(S) URL");
-                            });
-                        }
-                        ProxyType::DIRECT => {
-                            ui.label("DIRECT mode - No upstream proxy");
-                            ui.label("Requests are sent directly to their destination.");
-                        }
-                    }
-                });
-
-                ui.add_space(20.0);
-            });
-        });
-
-        // Bottom status bar
+        // Bottom status bar: must come before the central panel, which takes the rest
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Status:");
-                ui.label(&self.status_message);
-            });
+            ui.add(egui::Label::new(egui::RichText::new(&self.status_message).weak()).truncate());
         });
+
+        egui::TopBottomPanel::top("state_panel")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+            .show(ctx, |ui| self.show_state(ui));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    card(ui, "Company proxy", |ui| self.show_upstream(ui));
+                    card(ui, "Use it from WSL", |ui| self.show_wsl(ui));
+                    card(ui, "Check the connection", |ui| self.show_test(ui));
+                });
+            });
 
         if self.show_configuration_window {
             let mut open = true;
@@ -1070,9 +1110,9 @@ impl eframe::App for WinfoomrustApp {
                         ui.add_space(10.0);
                         ui.heading("WinfoomRust");
                         ui.add_space(5.0);
-                        ui.label("Version 1.0.1");
+                        ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
                         ui.add_space(10.0);
-                        ui.label("Proxy Facade for Windows");
+                        ui.label("Proxy facade for Windows and WSL");
                         ui.add_space(5.0);
                         ui.label("A local proxy server that forwards requests\nthrough a corporate proxy.");
                         ui.add_space(10.0);

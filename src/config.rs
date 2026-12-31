@@ -1,10 +1,12 @@
 // Application configuration
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 const CONFIG_DIR_NAME: &str = "winfoom-rust";
 const CONFIG_FILE_NAME: &str = "config.toml";
+/// Copy of a file that could not be read, since the next save replaces it.
+const INVALID_CONFIG_FILE_NAME: &str = "config.invalid.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProxyType {
@@ -44,6 +46,8 @@ pub struct Config {
     
     // Port local
     pub local_port: u16,
+    /// Also listen on the WSL network adapter
+    pub listen_wsl: bool,
     
     // Authentification
     pub http_auth_enabled: bool,
@@ -88,6 +92,7 @@ impl Default for Config {
             proxy_host: String::new(),
             proxy_port: 80,
             local_port: 3129,
+            listen_wsl: false,
             http_auth_enabled: false,
             use_current_credentials: cfg!(windows),
             proxy_username: String::new(),
@@ -120,15 +125,36 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let config_path = Self::config_path()?;
-        
+        Self::load_from(&Self::config_path()?)
+    }
+
+    fn load_from(config_path: &Path) -> Result<Self> {
         if !config_path.exists() {
             tracing::info!("Configuration not found, using default values");
             return Ok(Self::default());
         }
 
-        let content = std::fs::read_to_string(&config_path)?;
-        let mut config: Config = toml::from_str(&content)?;
+        let parsed = std::fs::read_to_string(config_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|content| Ok(toml::from_str::<Config>(&content)?));
+        let mut config = match parsed {
+            Ok(config) => config,
+            Err(e) => {
+                let copy = config_path.with_file_name(INVALID_CONFIG_FILE_NAME);
+                match std::fs::copy(config_path, &copy) {
+                    Ok(_) => anyhow::bail!(
+                        "Unable to read config.toml. Your file was copied to {}. Cause: {}",
+                        copy.display(),
+                        e
+                    ),
+                    Err(copy_error) => anyhow::bail!(
+                        "Unable to read config.toml, or to copy it ({}). Starting the proxy or saving will replace it. Cause: {}",
+                        copy_error,
+                        e
+                    ),
+                }
+            }
+        };
         config.normalize_auth_settings();
         
         tracing::info!("Configuration loaded from {:?}", config_path);
@@ -189,5 +215,26 @@ mod dirs {
         std::env::var("HOME")
             .ok()
             .map(|h| PathBuf::from(h).join(".config"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_file_is_reported_and_copied() {
+        let dir = std::env::temp_dir().join(format!("winfoomrust-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE_NAME);
+        let broken = "proxy_host = \"proxy.company.com\"\nproxy_port = oops\n";
+        std::fs::write(&path, broken).unwrap();
+
+        let error = Config::load_from(&path).unwrap_err().to_string();
+        let copy = std::fs::read_to_string(dir.join(INVALID_CONFIG_FILE_NAME)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(error.contains(INVALID_CONFIG_FILE_NAME), "{}", error);
+        assert_eq!(copy, broken);
     }
 }

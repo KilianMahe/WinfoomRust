@@ -3,10 +3,14 @@
 
 mod config;
 mod proxy;
+mod relay;
 mod gui;
 mod auth;
 mod pac;
 mod tray;
+mod wsl;
+#[cfg(test)]
+mod proxy_tests;
 
 use eframe::egui;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
@@ -88,7 +92,10 @@ fn init_tracing(log_dir: &Path, log_level: &str) -> tracing_appender::non_blocki
 async fn main() -> anyhow::Result<()> {
 
     // Load configuration
-    let config = config::Config::load().unwrap_or_default();
+    let (config, config_error) = match config::Config::load() {
+        Ok(config) => (config, None),
+        Err(e) => (config::Config::default(), Some(e.to_string())),
+    };
 
     // Prepare logs directory
     let log_dir = prepare_log_dir();
@@ -96,6 +103,9 @@ async fn main() -> anyhow::Result<()> {
     let _log_guard = init_tracing(&log_dir, &config.log_level);
 
     tracing::info!("Starting WinfoomRust");
+    if let Some(error) = &config_error {
+        tracing::error!("{}", error);
+    }
     tracing::info!("Logs directory: {:?}", log_dir);
     tracing::info!("Log retention: {} files max", MAX_LOG_FILES);
 
@@ -104,8 +114,8 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok());
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([700.0, 380.0])
-        .with_min_inner_size([700.0, 380.0])
+        .with_inner_size([760.0, 720.0])
+        .with_min_inner_size([560.0, 420.0])
         .with_clamp_size_to_monitor_size(true)
         .with_resizable(true)
         .with_title("WinfoomRust - Proxy Facade");
@@ -124,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     match eframe::run_native(
         "WinfoomRust",
         options,
-        Box::new(|_cc| Ok(Box::new(gui::WinfoomrustApp::new(config)))),
+        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, config_error, &cc.egui_ctx)))),
     ) {
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("eframe error: {:?}", e)),

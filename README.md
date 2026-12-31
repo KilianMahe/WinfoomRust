@@ -46,8 +46,7 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - Cache with configurable TTL and stale-while-revalidate mechanism
 - HTTP Auth:
   - Manual `BASIC`: supported
-  - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests
-  - `NTLM` / `KERBEROS` over HTTPS `CONNECT`: not yet supported
+  - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests and HTTPS `CONNECT` tunnels
   - `NTLM` / `KERBEROS` with manual credentials: not supported
 - `egui` graphical interface
 - Windows notification area (tray):
@@ -62,7 +61,7 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
 
 ### Prerequisites
 
-- Rust `1.75+`
+- Rust `1.89+`
 - Windows, Linux, or macOS
 - **No native dependencies** (all dependencies are managed by Cargo)
 
@@ -130,6 +129,12 @@ In `PAC` mode, the application directly evaluates the configured PAC file:
 
 Evaluation uses a built-in JavaScript engine (`boa_engine`) that implements all standard PAC functions. The PAC file configured in the application is used directly, independently of system proxy settings.
 
+### Use from WSL
+
+- If WSL uses the `mirrored` network mode, `127.0.0.1:3129` works from WSL as it is.
+- With the default NAT network, tick **Also listen on the WSL network** (`listen_wsl = true`). The proxy then also listens on the Windows address of the WSL network, and not on the local network. Windows may ask to allow it in the firewall.
+- **Copy for the terminal** and **Copy for Docker** give the commands to paste in WSL.
+
 ### Windows Tray
 
 - Closing with `X` minimizes the app to the tray.
@@ -143,6 +148,8 @@ The configuration file is saved automatically:
 - Windows: `%APPDATA%\winfoom-rust\config.toml`
 - Linux/macOS: `~/.config/winfoom-rust/config.toml`
 
+If this file cannot be read, the application says so, copies it to `config.invalid.toml` and starts with the default values.
+
 Warning: manual proxy passwords are currently stored in plain text in `config.toml`.
 
 Example:
@@ -152,6 +159,7 @@ proxy_type = "HTTP"
 proxy_host = "proxy.company.com"
 proxy_port = 8080
 local_port = 3129
+listen_wsl = false
 
 use_current_credentials = true
 proxy_username = ""
@@ -208,8 +216,12 @@ RUST_LOG=debug cargo run --release
 - Check the protocol (`BASIC`, `NTLM`, `KERBEROS`)
 - Check the credentials mode (`use_current_credentials`)
 - `BASIC` is blocked over unencrypted proxies unless `allow_insecure_basic = true`
-- `NTLM` / `KERBEROS` currently covers forwarded HTTP requests, not HTTPS `CONNECT` tunnels
 - Reminder: manual NTLM/Kerberos is not supported
+
+### `docker push` fails
+
+- The Docker daemon sends the images, not your shell: `http_proxy` in a terminal is not enough, the daemon needs its own [proxy configuration](https://docs.docker.com/engine/daemon/proxy/).
+- Layers are streamed without a size limit. An upload is only dropped after 10 minutes without any data.
 
 ### Compilation errors
 
@@ -224,27 +236,34 @@ src/
 ├── gui.rs       # Graphical interface (egui/eframe)
 ├── tray.rs      # Native Windows tray
 ├── proxy.rs     # Local proxy server + upstream routing
+├── relay.rs     # HTTP/1 relaying (streamed bodies)
 ├── auth.rs      # HTTP Auth / SSPI
+├── wsl.rs       # WSL network detection + commands to copy
 ├── pac.rs       # Built-in PAC evaluator (boa_engine) + cache
 └── config.rs    # Config loading/saving
 ```
+
+### Tests and Releases
+
+- Forgejo Actions run the tests on each push to `main` and each pull request (`.forgejo/workflows/tests.yml`). They run on Linux: the NTLM tests only run with `cargo test` on Windows.
+- To publish a version: set it in `Cargo.toml`, merge to `main`, then push an annotated tag `vX.Y.Z`. Forgejo tests and builds `winfoomrust.exe`, then sends the tag, `main` and the executable to GitHub. The tag message becomes the release notes.
+- The Forgejo repository needs the secret `GH_TOKEN`, a GitHub token that can write to the repository. A tag `v0.0.0-dryrun.1` runs everything except the publication.
 
 ### Core Technologies
 
 | Component | Crate | Role |
 |-----------|-------|------|
 | GUI | `egui` / `eframe` 0.28 | Desktop graphical interface |
-| Proxy server | `hyper` 1.4 + `tokio` 1.38 | Asynchronous HTTP server |
-| HTTP client | `reqwest` 0.12 | HTTP client (upstream + PAC download) |
+| Proxy server | `tokio` 1 | Asynchronous networking, HTTP/1 relaying in `relay.rs` |
+| HTTP client | `reqwest` 0.12 | PAC download and connection test |
 | PAC evaluation | `boa_engine` 0.20 | Pure Rust JavaScript engine |
-| Windows Auth | `windows` 0.58 | SSPI (NTLM/Kerberos) |
+| Windows Auth | `windows-sys` 0.59 | SSPI (NTLM/Kerberos) |
 
 ## Roadmap
 
 - Harden compatibility across multi-proxy environments
 - Extend test coverage
 - Improve binary distribution (packaging)
-- Add chunked request body forwarding
 
 ## Contributing
 
