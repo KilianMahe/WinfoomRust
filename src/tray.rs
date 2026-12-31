@@ -11,12 +11,13 @@ use std::{
 
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-    FindWindowW, GetMessageW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    FindWindowW, GetMessageW, KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer,
     SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_LEFTBUTTON, SW_RESTORE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    TPM_LEFTBUTTON, SW_RESTORE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    ASFW_ANY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 #[cfg(windows)]
@@ -47,12 +48,20 @@ const TRAY_CALLBACK_MSG: u32 = WM_USER + 1;
 const MENU_OPEN_ID: usize = 1001;
 #[cfg(windows)]
 const MENU_EXIT_ID: usize = 1002;
+#[cfg(windows)]
+const TRAY_CLASS: &str = "winfoom_tray_window";
+#[cfg(windows)]
+const ICON_TIMER_ID: usize = 1;
+#[cfg(windows)]
+const ICON_RETRY_MS: u32 = 2000;
 
 #[cfg(windows)]
 struct TrayLoopState {
     hmenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
     tx: Sender<TrayEvent>,
     wake_ctx: eframe::egui::Context,
+    /// Sent by Windows when the taskbar appears, or appears again
+    taskbar_created: u32,
 }
 
 #[cfg(windows)]
@@ -147,11 +156,46 @@ impl Drop for TrayController {
 }
 
 #[cfg(windows)]
-fn to_wide(text: &str) -> Vec<u16> {
+pub fn to_wide(text: &str) -> Vec<u16> {
     std::ffi::OsStr::new(text)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Shows the window of the instance that is already running, if there is one.
+#[cfg(windows)]
+pub fn show_running_instance() -> bool {
+    // SAFETY: the class name ends with a zero
+    unsafe {
+        let hwnd = FindWindowW(to_wide(TRAY_CLASS).as_ptr(), ptr::null());
+        if hwnd.is_null() {
+            return false;
+        }
+        // Windows only lets the program in use bring a window to the front
+        AllowSetForegroundWindow(ASFW_ANY);
+        PostMessageW(hwnd, WM_COMMAND, MENU_OPEN_ID, 0);
+        true
+    }
+}
+
+/// Adds the icon now, or as soon as the taskbar is ready: at the start of the
+/// session, the application may be faster.
+#[cfg(windows)]
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON;
+    nid.uCallbackMessage = TRAY_CALLBACK_MSG;
+    nid.hIcon = TrayController::tray_icon_handle();
+
+    if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+        SetTimer(hwnd, ICON_TIMER_ID, ICON_RETRY_MS, None);
+    } else {
+        KillTimer(hwnd, ICON_TIMER_ID);
+    }
 }
 
 #[cfg(windows)]
@@ -225,6 +269,10 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
             0
         }
+        WM_TIMER => {
+            add_tray_icon(hwnd);
+            0
+        }
         WM_DESTROY => {
             let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -234,7 +282,15 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let taskbar_created =
+                TRAY_STATE.with(|state| state.borrow().as_ref().map(|state| state.taskbar_created));
+            if taskbar_created == Some(msg) {
+                add_tray_icon(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -251,7 +307,7 @@ fn run_tray_loop(
             return Err("GetModuleHandleW failed".to_string());
         }
 
-        let class_name = to_wide("winfoom_tray_window");
+        let class_name = to_wide(TRAY_CLASS);
         let mut wnd_class = std::mem::zeroed::<WNDCLASSW>();
         wnd_class.lpfnWndProc = Some(tray_wnd_proc);
         wnd_class.hInstance = hinstance;
@@ -299,23 +355,11 @@ fn run_tray_loop(
                 hmenu,
                 tx,
                 wake_ctx,
+                taskbar_created: RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
             });
         });
 
-        let mut nid = std::mem::zeroed::<NOTIFYICONDATAW>();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON;
-        nid.uCallbackMessage = TRAY_CALLBACK_MSG;
-
-        nid.hIcon = TrayController::tray_icon_handle();
-
-        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
-            let _ = ready_tx.send(Err("Unable to add tray icon".to_string()));
-            return Err("Unable to add tray icon".to_string());
-        }
-
+        add_tray_icon(hwnd);
         let _ = ready_tx.send(Ok(hwnd as isize));
 
         let mut msg = std::mem::zeroed::<MSG>();

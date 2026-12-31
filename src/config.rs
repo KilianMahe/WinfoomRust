@@ -56,6 +56,8 @@ pub struct Config {
     pub use_current_credentials: bool,
     pub proxy_username: String,
     pub proxy_password: String,
+    /// The password as it is saved on Windows. Only used in the file.
+    pub proxy_password_protected: String,
     pub http_auth_protocol: HttpAuthProtocol,
     pub allow_insecure_basic: bool,
     
@@ -69,6 +71,7 @@ pub struct Config {
     // Timeouts (en secondes)
     pub socket_timeout: u64,
     pub connect_timeout: u64,
+    /// Time during which a proxy that cannot be reached is tried last
     pub blacklist_timeout: u64,
 
     // Cache PAC (en secondes)
@@ -87,6 +90,10 @@ pub struct Config {
     
     // Logging
     pub log_level: String,
+
+    /// What the user must know about the file that was just read
+    #[serde(skip)]
+    pub load_warning: Option<String>,
 }
 
 impl Default for Config {
@@ -102,6 +109,7 @@ impl Default for Config {
             use_current_credentials: cfg!(windows),
             proxy_username: String::new(),
             proxy_password: String::new(),
+            proxy_password_protected: String::new(),
             http_auth_protocol: HttpAuthProtocol::NTLM,
             allow_insecure_basic: false,
             proxy_pac_file_location: String::new(),
@@ -118,6 +126,7 @@ impl Default for Config {
             autodetect: false,
             api_port: 3128,
             log_level: "info".to_string(),
+            load_warning: None,
         }
     }
 }
@@ -162,20 +171,58 @@ impl Config {
             }
         };
         config.normalize_auth_settings();
-        
+        config.read_protected_password(config_path);
+
         tracing::info!("Configuration loaded from {:?}", config_path);
         Ok(config)
     }
 
+    /// A password in clear text, from an older version or typed in the file, is
+    /// used as it is and protected at once.
+    #[cfg(windows)]
+    fn read_protected_password(&mut self, config_path: &Path) {
+        let protected = std::mem::take(&mut self.proxy_password_protected);
+        if !self.proxy_password.is_empty() {
+            match self.save_to(config_path) {
+                Ok(()) => tracing::info!("The saved password is now protected"),
+                Err(e) => tracing::warn!("Unable to protect the saved password: {}", e),
+            }
+        } else if !protected.is_empty() {
+            match crate::secret::unprotect(&protected) {
+                Ok(password) => self.proxy_password = password,
+                Err(e) => {
+                    self.load_warning = Some(format!(
+                        "The saved password cannot be read with this Windows account. Please type it again. Cause: {}",
+                        e
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn read_protected_password(&mut self, _config_path: &Path) {}
+
     pub fn save(&self) -> Result<()> {
-        let config_path = Self::config_path()?;
-        
+        self.save_to(&Self::config_path()?)
+    }
+
+    fn save_to(&self, config_path: &Path) -> Result<()> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let content = toml::to_string_pretty(self)?;
-        std::fs::write(&config_path, content)?;
+        #[allow(unused_mut)]
+        let mut saved = self.clone();
+        #[cfg(windows)]
+        if !saved.proxy_password.is_empty() {
+            saved.proxy_password_protected = crate::secret::protect(&saved.proxy_password)
+                .map_err(|e| anyhow::anyhow!("Unable to protect the password: {}", e))?;
+            saved.proxy_password.clear();
+        }
+
+        let content = toml::to_string_pretty(&saved)?;
+        std::fs::write(config_path, content)?;
         
         tracing::info!("Configuration saved to {:?}", config_path);
         Ok(())
@@ -190,9 +237,10 @@ impl Config {
 
     fn normalize_auth_settings(&mut self) {
         if !self.http_auth_enabled {
-            self.http_auth_enabled = self.use_current_credentials
-                || !self.proxy_username.is_empty()
-                || !self.proxy_password.is_empty();
+            // Without BASIC, they are the credentials of a SOCKS proxy
+            let http_credentials = self.http_auth_protocol == HttpAuthProtocol::BASIC
+                && !(self.proxy_username.is_empty() && self.proxy_password.is_empty());
+            self.http_auth_enabled = self.use_current_credentials || http_credentials;
         }
 
         if !self.http_auth_enabled {
@@ -242,5 +290,36 @@ mod tests {
 
         assert!(error.contains(INVALID_CONFIG_FILE_NAME), "{}", error);
         assert_eq!(copy, broken);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_password_is_never_left_in_clear_text() {
+        let dir = std::env::temp_dir().join(format!("winfoomrust-password-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE_NAME);
+        // Written by version 1.2.0, which did not protect the password
+        std::fs::write(
+            &path,
+            "http_auth_enabled = true\nuse_current_credentials = false\nhttp_auth_protocol = \"BASIC\"\n\
+             proxy_username = \"user\"\nproxy_password = \"s3cret é\"\nlocal_port = 4000\n",
+        )
+        .unwrap();
+
+        // The first reading protects it, and the second one reads the protected form
+        for _ in 0..2 {
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.proxy_password, "s3cret é");
+            assert_eq!((config.proxy_username.as_str(), config.local_port), ("user", 4000));
+            assert!(config.http_auth_enabled && config.load_warning.is_none());
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("s3cret"));
+        }
+
+        // A file from another account
+        std::fs::write(&path, "proxy_password_protected = \"AAAA\"\nproxy_username = \"user\"\n").unwrap();
+        let config = Config::load_from(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(config.proxy_password.is_empty() && config.load_warning.is_some());
+        assert_eq!(config.proxy_username, "user");
     }
 }

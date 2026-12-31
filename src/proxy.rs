@@ -116,6 +116,7 @@ impl ProxyServer {
             auth_handler,
             pac_resolver,
             dns_negative_cache,
+            failed_proxies: FailedProxies::new(startup_config.blacklist_timeout),
         });
 
         // Launch the server in a separate task
@@ -298,6 +299,62 @@ struct ClientContext {
     auth_handler: Arc<AuthHandler>,
     pac_resolver: Option<Arc<PacResolver>>,
     dns_negative_cache: Arc<StdMutex<HashMap<String, Instant>>>,
+    failed_proxies: FailedProxies,
+}
+
+/// The connection to the proxy itself failed, whatever the destination.
+#[derive(Debug, thiserror::Error)]
+#[error("The proxy {0} cannot be reached: {1}")]
+pub struct ProxyUnreachable(String, String);
+
+impl ProxyUnreachable {
+    pub fn wrap(proxy: &str, error: anyhow::Error) -> anyhow::Error {
+        let reason = ProxyUnreachable(proxy.to_string(), error.to_string());
+        error.context(reason)
+    }
+}
+
+/// Proxies that could not be reached lately. They are tried after the others, and
+/// not left out: with a single proxy, nothing changes.
+struct FailedProxies {
+    timeout: Duration,
+    failed_at: StdMutex<HashMap<String, Instant>>,
+}
+
+impl FailedProxies {
+    fn new(timeout_seconds: u64) -> Self {
+        FailedProxies {
+            timeout: Duration::from_secs(timeout_seconds),
+            failed_at: StdMutex::default(),
+        }
+    }
+
+    fn sort(&self, candidates: Vec<Option<String>>) -> Vec<Option<String>> {
+        let mut failed_at = self.failed_at.lock().unwrap();
+        failed_at.retain(|_, at| at.elapsed() < self.timeout);
+        let (failed, mut sorted): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|candidate| candidate.as_ref().is_some_and(|proxy| failed_at.contains_key(proxy)));
+        sorted.extend(failed);
+        sorted
+    }
+
+    fn record<T>(&self, candidate: Option<&str>, attempt: &Result<T>) {
+        let Some(proxy) = candidate else {
+            return;
+        };
+        let mut failed_at = self.failed_at.lock().unwrap();
+        match attempt {
+            Ok(_) => {
+                failed_at.remove(proxy);
+            }
+            Err(e) if e.is::<ProxyUnreachable>() => {
+                failed_at.insert(proxy.to_string(), Instant::now());
+            }
+            // The proxy answered: the destination is the problem
+            Err(_) => {}
+        }
+    }
 }
 
 impl ClientContext {
@@ -519,6 +576,7 @@ impl ClientContext {
                 Ok::<_, anyhow::Error>((conn, false, None))
             }
             .await;
+            self.failed_proxies.record(candidate.as_deref(), &attempt);
 
             match attempt {
                 Ok(connected) => return Ok(connected),
@@ -533,7 +591,9 @@ impl ClientContext {
     }
 
     async fn upstream_candidates(&self, url: &str) -> Result<Vec<Option<String>>> {
-        build_upstream_proxy_candidates(&self.config, self.pac_resolver.clone(), url).await
+        let candidates =
+            build_upstream_proxy_candidates(&self.config, self.pac_resolver.clone(), url).await?;
+        Ok(self.failed_proxies.sort(candidates))
     }
 
     /// Opens a raw stream to the target, directly or through a SOCKS proxy.
@@ -564,6 +624,7 @@ impl ClientContext {
             } else {
                 self.open_stream(scheme, address, target).await.map(Conn::new)
             };
+            self.failed_proxies.record(candidate.as_deref(), &attempt);
 
             match attempt {
                 Ok(conn) => return Ok(conn),
@@ -720,6 +781,12 @@ pub async fn tcp_connect(config: &Config, address: &str) -> Result<TcpStream> {
     Ok(stream)
 }
 
+pub async fn proxy_connect(config: &Config, proxy: &str) -> Result<TcpStream> {
+    tcp_connect(config, proxy)
+        .await
+        .map_err(|e| ProxyUnreachable::wrap(proxy, e))
+}
+
 pub async fn tls_connect(
     stream: TcpStream,
     host: &str,
@@ -869,7 +936,7 @@ async fn connect_via_socks_upstream(
     let (host, port) = parse_host_port(target_host_port)?;
     let target = (host.as_str(), port);
     let (user, password) = (config.proxy_username.as_str(), config.proxy_password.as_str());
-    let socket = tcp_connect(config, upstream_host_port).await?;
+    let socket = proxy_connect(config, upstream_host_port).await?;
 
     let handshake = async {
         Ok::<_, tokio_socks::Error>(match (socks_scheme, user.is_empty()) {

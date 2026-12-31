@@ -2,7 +2,7 @@
 
 > **Project status: stable release**
 
-Current version: **1.2.0**
+Current version: **1.3.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -122,6 +122,7 @@ proxy_port = 8080
 local_port = 3129
 use_current_credentials = false
 proxy_username = "DOMAIN\\username"
+# Encrypted by the application at the first launch on Windows
 proxy_password = "password"
 http_auth_protocol = "BASIC"
 # Needed when the proxy itself does not use HTTPS
@@ -134,6 +135,9 @@ allow_insecure_basic = true
 proxy_type = "SOCKS5"
 proxy_host = "socks.proxy.com"
 proxy_port = 1080
+# Only if the proxy asks for them
+proxy_username = ""
+proxy_password = ""
 local_port = 3129
 ```
 

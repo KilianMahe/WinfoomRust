@@ -4,7 +4,7 @@
 
 HTTP(S) facade proxy in Rust for working with HTTP, SOCKS, and PAC proxies, with a desktop GUI.
 
-Current version: **1.2.0**
+Current version: **1.3.0**
 
 **This project is open source and developed with AI assistance.**
 
@@ -15,7 +15,7 @@ Current version: **1.2.0**
 ## Table of Contents
 
 - [Overview](#overview)
-- [What's New in 1.2.0](#whats-new-in-120)
+- [What's New in 1.3.0](#whats-new-in-130)
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
@@ -33,17 +33,18 @@ Current version: **1.2.0**
 WinfoomRust is a reimplementation of [Winfoom](https://github.com/ecovaci/winfoom) in Rust.  
 The application exposes a local proxy (default `127.0.0.1:3129`) and relays requests to an upstream proxy, handling authentication and connectivity scenarios.
 
-## What's New in 1.2.0
+## What's New in 1.3.0
 
-- **PAC file:** it is read again every hour, and the previous one stays in use if that fails.
-- **Network not ready at launch:** the proxy starts anyway and tries to load the PAC file every 10 seconds.
-- **Without proxy:** in HTTP and SOCKS modes, a list of names, addresses and networks to reach directly.
+- **Password:** it is saved encrypted with your Windows account. One already saved in plain text still works, and is encrypted at the first launch.
+- **Start with Windows:** a new option, off by default. Opening the application twice shows the window that is already running.
+- **Failing proxy:** when a PAC file gives several proxies, one that cannot be reached is tried last for a while.
+- **SOCKS:** the username and password can be typed in the window.
 
 ## Features
 
 - Upstream proxy types:
   - `HTTP`
-  - `SOCKS4` / `SOCKS5`
+  - `SOCKS4` / `SOCKS5`, with an optional sign-in
   - `PAC` (built-in evaluation via JavaScript engine)
   - `DIRECT`
 - Built-in PAC evaluation:
@@ -51,6 +52,7 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - Support for local PAC files (`C:\...\proxy.pac`, `file:///...`) and remote ones (`http://...`)
   - Support for standard PAC helpers including temporal ranges (`weekdayRange`, `dateRange`, `timeRange`)
   - Cache with configurable TTL and stale-while-revalidate mechanism
+  - When a file gives several proxies, one that cannot be reached is tried last for a while
   - File read again every hour (configurable), and retried when the network is not ready at launch
 - List of addresses reached without the proxy (HTTP and SOCKS modes)
 - HTTP Auth:
@@ -59,7 +61,9 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - `NTLM` / `KERBEROS` with manual credentials: not supported
 - Streamed uploads and downloads, `docker push` included
 - WSL support: optional listener on the WSL network, with ready-to-paste commands for the terminal and Docker
+- Password saved with Windows encryption (DPAPI)
 - `egui` graphical interface
+- Start with Windows (off by default), and a single instance at a time
 - Windows notification area (tray):
   - Left click: restore window
   - Right click: `Open` / `Quit` menu
@@ -134,7 +138,7 @@ All dependencies are Rust crates managed automatically by Cargo during compilati
 1. Launch the application.
 2. In **Company proxy**, select the type: `HTTP`, `PAC file`, `SOCKS5`, `SOCKS4` or `None (direct)`.
 3. Enter the address and port of the proxy, or the PAC file.
-4. Choose the **Sign-in**: `None`, `Windows session (NTLM)`, `Windows session (Kerberos)` or `Password (BASIC)`.
+4. For an HTTP proxy or a PAC file, choose the **Sign-in**: `None`, `Windows session (NTLM)`, `Windows session (Kerberos)` or `Password (BASIC)`.
 5. Click **Start**. The settings can be changed again after **Stop**.
 6. Click **Test** in **Check the connection**.
 7. Configure client applications to use `127.0.0.1:3129`.
@@ -170,6 +174,10 @@ A name is not resolved to check whether it belongs to a network: list the name t
 - With the default NAT network, tick **Also listen on the WSL network** (`listen_wsl = true`). The proxy then also listens on the Windows address of the WSL network, and not on the local network. Windows may ask to allow it in the firewall.
 - **Copy for the terminal** and **Copy for Docker** give the commands to paste in WSL.
 
+### Start with Windows
+
+Tick **Start with Windows** in **File** → **Configuration**, with **Start the proxy when the application opens** and **Open the application minimized** if needed. Opening the application a second time shows the window that is already running.
+
 ### Windows Tray
 
 - Closing with `X` minimizes the app to the tray.
@@ -185,7 +193,9 @@ The configuration file is saved automatically:
 
 If this file cannot be read, the application says so, copies it to `config.invalid.toml` and starts with the default values.
 
-Warning: manual proxy passwords are currently stored in plain text in `config.toml`.
+On Windows, the password is saved encrypted in `proxy_password_protected`: only your Windows account on this computer can read it. A password in plain text in `proxy_password`, from an older version or typed by hand, still works and is encrypted at the next launch. After going back to version 1.2.0 or older, it must be typed again.
+
+On Linux and macOS, the password is saved in plain text.
 
 Example:
 
@@ -211,7 +221,8 @@ pac_refresh_seconds = 3600
 
 socket_timeout = 60
 connect_timeout = 20
-blacklist_timeout = 30
+# Time during which a proxy that cannot be reached is tried after the others, 0 to disable
+blacklist_timeout = 200
 
 autostart = false
 start_minimized = false
@@ -278,6 +289,8 @@ src/
 ├── auth.rs      # HTTP Auth / SSPI
 ├── wsl.rs       # WSL network detection + commands to copy
 ├── bypass.rs    # Addresses reached without the proxy
+├── secret.rs    # Saved password encryption (DPAPI)
+├── startup.rs   # Start with Windows + single instance
 ├── pac.rs       # Built-in PAC evaluator (boa_engine) + cache
 └── config.rs    # Config loading/saving
 ```
@@ -290,7 +303,7 @@ src/
 | Proxy server | `tokio` 1 | Asynchronous networking, HTTP/1 relaying in `relay.rs` |
 | HTTP client | `reqwest` 0.12 | PAC download and connection test |
 | PAC evaluation | `boa_engine` 0.20 | Pure Rust JavaScript engine |
-| Windows Auth | `windows-sys` 0.59 | SSPI (NTLM/Kerberos) |
+| Windows Auth | `windows-sys` 0.59 | SSPI (NTLM/Kerberos), DPAPI |
 
 ## Roadmap
 

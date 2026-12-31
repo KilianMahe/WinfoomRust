@@ -1,7 +1,7 @@
 // Authentication management
 use crate::config::Config;
 use crate::config::HttpAuthProtocol;
-use crate::proxy::{handshake_timeout, parse_host_port, tcp_connect, tls_connect};
+use crate::proxy::{handshake_timeout, parse_host_port, proxy_connect, tls_connect, ProxyUnreachable};
 use crate::relay::{self, Activity, Conn, Head};
 use anyhow::Result;
 use base64::Engine;
@@ -90,12 +90,15 @@ impl AuthHandler {
     }
 
     async fn open(&self, upstream: &str, tls: bool) -> Result<Conn> {
-        let stream = tcp_connect(&self.config, upstream).await?;
+        let stream = proxy_connect(&self.config, upstream).await?;
         if !tls {
             return Ok(Conn::new(stream));
         }
         let (host, _) = parse_host_port(upstream)?;
-        Ok(Conn::new(tls_connect(stream, &host).await?))
+        let stream = tls_connect(stream, &host)
+            .await
+            .map_err(|e| ProxyUnreachable::wrap(upstream, e))?;
+        Ok(Conn::new(stream))
     }
 
     /// Sends a request without body and reads the response. The body of a refusal

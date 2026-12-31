@@ -5,7 +5,7 @@ use crate::proxy::ProxyServer;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 const LAYER: usize = 20 * 1024 * 1024;
 
@@ -270,6 +270,81 @@ async fn listed_addresses_do_not_use_the_proxy() {
     client.write_all(format!("CONNECT 127.0.0.1:{registry} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
     assert!(read_head(&mut client).await.unwrap().starts_with("HTTP/1.1 200"));
     assert_eq!(proxy_log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_proxy_is_tried_last_for_a_while() {
+    let (healthy, log) = fake_http_server(CREATED).await;
+    // Reserved, but nobody listens yet: the connections are refused
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let down = reserved.local_addr().unwrap().port();
+    let path = std::env::temp_dir().join(format!("winfoomrust-down-{}.pac", std::process::id()));
+    let pac = format!("function FindProxyForURL(url, host) {{ return 'PROXY 127.0.0.1:{down}; PROXY 127.0.0.1:{healthy}'; }}");
+    std::fs::write(&path, pac).unwrap();
+    let (_server, port) = start_proxy(|c| {
+        c.proxy_type = ProxyType::PAC;
+        c.proxy_pac_file_location = path.to_str().unwrap().into();
+        c.blacklist_timeout = 3;
+    })
+    .await;
+    std::fs::remove_file(&path).unwrap();
+
+    let send = || async {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(b"GET http://registry.test/ HTTP/1.1\r\nHost: registry.test\r\n\r\n").await.unwrap();
+        response(&mut client).await
+    };
+    assert!(send().await.starts_with("HTTP/1.1 201"));
+
+    // It comes back, but is not used before the delay
+    let listener = reserved.listen(8).unwrap();
+    assert!(send().await.starts_with("HTTP/1.1 201"));
+    assert_eq!(log.lock().unwrap().len(), 2);
+    let early = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(early.is_err(), "the failed proxy was used too early");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (answer, ()) = tokio::join!(send(), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_head(&mut stream).await.unwrap();
+        stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    });
+    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks5_uses_the_saved_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks = listener.local_addr().unwrap().port();
+    let seen = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        stream.read_exact(&mut vec![0; greeting[1] as usize]).await.unwrap();
+        stream.write_all(&[5, 2]).await.unwrap(); // username and password required
+        let mut credentials = [0; 14];
+        stream.read_exact(&mut credentials).await.unwrap();
+        stream.write_all(&[1, 0]).await.unwrap();
+        let mut request = [0; 5];
+        stream.read_exact(&mut request).await.unwrap();
+        stream.read_exact(&mut vec![0; request[4] as usize + 2]).await.unwrap();
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        credentials
+    });
+    let (_server, port) = start_proxy(|c| {
+        c.proxy_type = ProxyType::SOCKS5;
+        c.proxy_host = "127.0.0.1".into();
+        c.proxy_port = socks;
+        c.proxy_username = "user".into();
+        c.proxy_password = "secret!".into();
+    })
+    .await;
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(b"CONNECT registry.test:443 HTTP/1.1\r\n\r\n").await.unwrap();
+    assert!(read_head(&mut client).await.unwrap().starts_with("HTTP/1.1 200"));
+    assert_eq!(&seen.await.unwrap(), b"\x01\x04user\x07secret!");
 }
 
 #[tokio::test(flavor = "multi_thread")]

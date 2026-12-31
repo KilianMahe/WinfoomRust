@@ -5,6 +5,10 @@ mod bypass;
 mod config;
 mod proxy;
 mod relay;
+#[cfg(windows)]
+mod secret;
+#[cfg(windows)]
+mod startup;
 mod gui;
 mod auth;
 mod pac;
@@ -91,10 +95,17 @@ fn init_tracing(log_dir: &Path, log_level: &str) -> tracing_appender::non_blocki
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if !startup::is_first_instance() {
+        return Ok(());
+    }
 
     // Load configuration
     let (config, config_error) = match config::Config::load() {
-        Ok(config) => (config, None),
+        Ok(mut config) => {
+            let warning = config.load_warning.take();
+            (config, warning)
+        }
         Err(e) => (config::Config::default(), Some(e.to_string())),
     };
 

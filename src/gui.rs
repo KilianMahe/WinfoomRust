@@ -3,6 +3,8 @@ use crate::config::{Config, ProxyType, HttpAuthProtocol};
 use crate::bypass;
 use crate::pac::{PacResolver, PAC_RETRY_INTERVAL};
 use crate::proxy::{ProxyServer, WslListener, WslStatus};
+#[cfg(windows)]
+use crate::startup;
 use crate::tray::{TrayController, TrayEvent};
 use crate::wsl::{self, WslNetwork};
 use eframe::egui;
@@ -34,6 +36,8 @@ pub struct WinfoomrustApp {
     status_message: String,
     error_message: Arc<Mutex<String>>,
     show_password: bool,
+    #[cfg(windows)]
+    start_with_windows: bool,
     runtime: tokio::runtime::Runtime,
     initialized: bool,
     test_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -81,6 +85,8 @@ impl WinfoomrustApp {
             status_message: "Proxy stopped".to_string(),
             error_message: Arc::new(Mutex::new(config_error.unwrap_or_default())),
             show_password: false,
+            #[cfg(windows)]
+            start_with_windows: startup::starts_with_windows(),
             runtime: tokio::runtime::Runtime::new().unwrap(),
             initialized: false,
             test_result: Arc::new(Mutex::new(None)),
@@ -558,6 +564,15 @@ impl WinfoomrustApp {
                              <local>: names without a dot",
                         );
                         ui.end_row();
+
+                        // SOCKS4 only knows a user name
+                        let kind = self.config.proxy_type.clone();
+                        if matches!(kind, ProxyType::SOCKS4 | ProxyType::SOCKS5) {
+                            self.show_username(ui, "optional");
+                        }
+                        if matches!(kind, ProxyType::SOCKS5) {
+                            self.show_password(ui, "optional");
+                        }
                     });
                     if let Some(entry) = bypass::first_invalid(&self.config.proxy_bypass) {
                         ui.colored_label(
@@ -587,6 +602,30 @@ impl WinfoomrustApp {
                 self.show_authentication(ui);
             }
         });
+    }
+
+    fn show_username(&mut self, ui: &mut egui::Ui, hint: &str) {
+        ui.label("Username");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.config.proxy_username)
+                .hint_text(hint)
+                .desired_width(260.0),
+        );
+        ui.end_row();
+    }
+
+    fn show_password(&mut self, ui: &mut egui::Ui, hint: &str) {
+        ui.label("Password");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.config.proxy_password)
+                    .password(!self.show_password)
+                    .hint_text(hint)
+                    .desired_width(260.0),
+            );
+            ui.toggle_value(&mut self.show_password, "Show");
+        });
+        ui.end_row();
     }
 
     fn show_authentication(&mut self, ui: &mut egui::Ui) {
@@ -626,22 +665,8 @@ impl WinfoomrustApp {
             ui.end_row();
 
             if selected == AuthChoice::Basic {
-                ui.label("Username");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.config.proxy_username).desired_width(260.0),
-                );
-                ui.end_row();
-
-                ui.label("Password");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.proxy_password)
-                            .password(!self.show_password)
-                            .desired_width(260.0),
-                    );
-                    ui.toggle_value(&mut self.show_password, "Show");
-                });
-                ui.end_row();
+                self.show_username(ui, "");
+                self.show_password(ui, "");
             }
         });
 
@@ -671,7 +696,9 @@ impl WinfoomrustApp {
             if !self.config.allow_insecure_basic {
                 ui.colored_label(warning, "Tick this box if your company proxy does not use HTTPS, which is the usual case.");
             }
-            ui.colored_label(warning, "The password is saved in plain text in config.toml.");
+            if !cfg!(windows) {
+                ui.colored_label(warning, "The password is saved in plain text in config.toml.");
+            }
         }
     }
 
@@ -967,7 +994,10 @@ impl eframe::App for WinfoomrustApp {
                     
                     if ui.add_enabled(!self.controls_locked(), egui::Button::new("Reload configuration")).clicked() {
                         match Config::load() {
-                            Ok(config) => {
+                            Ok(mut config) => {
+                                if let Some(warning) = config.load_warning.take() {
+                                    *self.error_message.lock().unwrap() = warning;
+                                }
                                 self.config = config;
                                 self.status_message = "Configuration reloaded".to_string();
                             }
@@ -1050,8 +1080,20 @@ impl eframe::App for WinfoomrustApp {
                 .show(ctx, |ui| {
                     ui.add_space(5.0);
 
-                    ui.checkbox(&mut self.config.autostart, "Auto-start proxy");
-                    ui.checkbox(&mut self.config.start_minimized, "Start application minimized");
+                    #[cfg(windows)]
+                    if ui
+                        .checkbox(&mut self.start_with_windows, "Start with Windows")
+                        .on_hover_text("Applied at once. Tick it again if you move winfoomrust.exe.")
+                        .changed()
+                    {
+                        if let Err(e) = startup::set_start_with_windows(self.start_with_windows) {
+                            self.status_message = format!("Error: {}", e);
+                            tracing::error!("Start with Windows: {}", e);
+                        }
+                        self.start_with_windows = startup::starts_with_windows();
+                    }
+                    ui.checkbox(&mut self.config.autostart, "Start the proxy when the application opens");
+                    ui.checkbox(&mut self.config.start_minimized, "Open the application minimized");
 
                     ui.add_space(5.0);
                     ui.separator();
@@ -1075,10 +1117,11 @@ impl eframe::App for WinfoomrustApp {
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label("Blacklist timeout (s):");
+                        ui.label("Try a failing proxy last for (s):");
                         ui.add(egui::DragValue::new(&mut self.config.blacklist_timeout)
                             .speed(1)
-                            .range(10..=300));
+                            .range(0..=3600))
+                            .on_hover_text("When a PAC file gives several proxies. 0 keeps the order of the file.");
                     });
 
                     ui.horizontal(|ui| {
