@@ -27,6 +27,8 @@ tower-service = "0.3"
 # Client HTTP
 reqwest = { version = "0.12", features = ["json", "socks", "native-tls-alpn", "blocking", "stream"] }
 tokio-socks = "0.5"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 
 # Évaluation PAC (moteur JavaScript intégré)
 boa_engine = "0.20"

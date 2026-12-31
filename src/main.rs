@@ -3,10 +3,13 @@
 
 mod config;
 mod proxy;
+mod relay;
 mod gui;
 mod auth;
 mod pac;
 mod tray;
+#[cfg(test)]
+mod proxy_tests;
 
 use eframe::egui;
 use tracing_subscriber::fmt::writer::MakeWriterExt;

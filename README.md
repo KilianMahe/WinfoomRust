@@ -46,8 +46,7 @@ The application exposes a local proxy (default `127.0.0.1:3129`) and relays requ
   - Cache with configurable TTL and stale-while-revalidate mechanism
 - HTTP Auth:
   - Manual `BASIC`: supported
-  - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests
-  - `NTLM` / `KERBEROS` over HTTPS `CONNECT`: not yet supported
+  - `NTLM` / `KERBEROS` + `use_current_credentials = true` (Windows): supported for forwarded HTTP requests and HTTPS `CONNECT` tunnels
   - `NTLM` / `KERBEROS` with manual credentials: not supported
 - `egui` graphical interface
 - Windows notification area (tray):
@@ -208,8 +207,12 @@ RUST_LOG=debug cargo run --release
 - Check the protocol (`BASIC`, `NTLM`, `KERBEROS`)
 - Check the credentials mode (`use_current_credentials`)
 - `BASIC` is blocked over unencrypted proxies unless `allow_insecure_basic = true`
-- `NTLM` / `KERBEROS` currently covers forwarded HTTP requests, not HTTPS `CONNECT` tunnels
 - Reminder: manual NTLM/Kerberos is not supported
+
+### `docker push` fails
+
+- The Docker daemon sends the images, not your shell: `http_proxy` in a terminal is not enough, the daemon needs its own [proxy configuration](https://docs.docker.com/engine/daemon/proxy/).
+- Layers are streamed without a size limit. An upload is only dropped after 10 minutes without any data.
 
 ### Compilation errors
 
@@ -224,6 +227,7 @@ src/
 ├── gui.rs       # Graphical interface (egui/eframe)
 ├── tray.rs      # Native Windows tray
 ├── proxy.rs     # Local proxy server + upstream routing
+├── relay.rs     # HTTP/1 relaying (streamed bodies)
 ├── auth.rs      # HTTP Auth / SSPI
 ├── pac.rs       # Built-in PAC evaluator (boa_engine) + cache
 └── config.rs    # Config loading/saving
@@ -244,7 +248,6 @@ src/
 - Harden compatibility across multi-proxy environments
 - Extend test coverage
 - Improve binary distribution (packaging)
-- Add chunked request body forwarding
 
 ## Contributing
 
