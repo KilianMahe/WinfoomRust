@@ -129,6 +129,12 @@ In `PAC` mode, the application directly evaluates the configured PAC file:
 
 Evaluation uses a built-in JavaScript engine (`boa_engine`) that implements all standard PAC functions. The PAC file configured in the application is used directly, independently of system proxy settings.
 
+### Use from WSL
+
+- If WSL uses the `mirrored` network mode, `127.0.0.1:3129` works from WSL as it is.
+- With the default NAT network, tick **Also listen on the WSL network** (`listen_wsl = true`). The proxy then also listens on the Windows address of the WSL network, and not on the local network. Windows may ask to allow it in the firewall.
+- **Copy for the terminal** and **Copy for Docker** give the commands to paste in WSL.
+
 ### Windows Tray
 
 - Closing with `X` minimizes the app to the tray.
@@ -151,6 +157,7 @@ proxy_type = "HTTP"
 proxy_host = "proxy.company.com"
 proxy_port = 8080
 local_port = 3129
+listen_wsl = false
 
 use_current_credentials = true
 proxy_username = ""
@@ -229,6 +236,7 @@ src/
 ├── proxy.rs     # Local proxy server + upstream routing
 ├── relay.rs     # HTTP/1 relaying (streamed bodies)
 ├── auth.rs      # HTTP Auth / SSPI
+├── wsl.rs       # WSL network detection + commands to copy
 ├── pac.rs       # Built-in PAC evaluator (boa_engine) + cache
 └── config.rs    # Config loading/saving
 ```

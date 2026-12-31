@@ -8,6 +8,7 @@ mod gui;
 mod auth;
 mod pac;
 mod tray;
+mod wsl;
 #[cfg(test)]
 mod proxy_tests;
 
@@ -107,8 +108,8 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok());
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([700.0, 380.0])
-        .with_min_inner_size([700.0, 380.0])
+        .with_inner_size([760.0, 720.0])
+        .with_min_inner_size([560.0, 420.0])
         .with_clamp_size_to_monitor_size(true)
         .with_resizable(true)
         .with_title("WinfoomRust - Proxy Facade");
@@ -127,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
     match eframe::run_native(
         "WinfoomRust",
         options,
-        Box::new(|_cc| Ok(Box::new(gui::WinfoomrustApp::new(config)))),
+        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, &cc.egui_ctx)))),
     ) {
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::anyhow!("eframe error: {:?}", e)),

@@ -3,10 +3,12 @@ use crate::config::Config;
 use crate::config::ProxyType;
 use crate::auth::AuthHandler;
 use crate::pac::PacResolver;
+use crate::wsl::{self, WslNetwork};
 use anyhow::Result;
 use crate::relay::{self, Activity, Conn, CopyError, Head};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,6 +32,8 @@ pub struct ProxyServer {
     dns_negative_cache: Arc<StdMutex<HashMap<String, Instant>>>,
     listener: Option<TcpListener>,
     server_handle: Option<tokio::task::JoinHandle<()>>,
+    wsl_handle: Option<tokio::task::JoinHandle<()>>,
+    wsl_listener: Arc<WslListener>,
 }
 
 impl ProxyServer {
@@ -57,6 +61,8 @@ impl ProxyServer {
             dns_negative_cache: Arc::new(StdMutex::new(HashMap::new())),
             listener: None,
             server_handle: None,
+            wsl_handle: None,
+            wsl_listener: Arc::default(),
         }
     }
 
@@ -105,33 +111,27 @@ impl ProxyServer {
         }
         
         let context = Arc::new(ClientContext {
-            config: startup_config,
+            config: startup_config.clone(),
             auth_handler,
             pac_resolver,
             dns_negative_cache,
         });
 
         // Launch the server in a separate task
-        let handle = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, client_addr)) => {
-                        tracing::debug!("New connection from {}", client_addr);
-                        let context = Arc::clone(&context);
-                        tokio::spawn(async move { context.handle(stream, client_addr).await });
-                    }
-                    Err(e) => {
-                        tracing::error!("Accept error: {}", e);
-                        break;
-                    }
-                }
-            }
-
-            tracing::info!("Server loop terminated");
-        });
+        self.wsl_listener.set_enabled(startup_config.listen_wsl);
+        self.wsl_handle = Some(tokio::spawn(serve_wsl(
+            startup_config.local_port,
+            Arc::clone(&context),
+            Arc::clone(&self.wsl_listener),
+        )));
+        let handle = tokio::spawn(accept_loop(listener, context));
 
         self.server_handle = Some(handle);
         Ok(())
+    }
+
+    pub fn wsl_listener(&self) -> Arc<WslListener> {
+        Arc::clone(&self.wsl_listener)
     }
 
     pub async fn stop(&mut self) -> Result<()> {
@@ -143,6 +143,11 @@ impl ProxyServer {
             tracing::debug!("Server task cancelled");
         }
         
+        if let Some(handle) = self.wsl_handle.take() {
+            handle.abort();
+        }
+        self.wsl_listener.set_status(WslStatus::default());
+
         // Close the listener
         if let Some(listener) = self.listener.take() {
             drop(listener);
@@ -161,6 +166,109 @@ impl ProxyServer {
         Ok(())
     }
 
+}
+
+/// State of the listener that WSL uses when it has its own network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WslStatus {
+    /// No WSL network yet: the listener opens as soon as WSL starts
+    #[default]
+    Waiting,
+    Listening(SocketAddr),
+    Failed(String),
+}
+
+/// Lets the interface follow the WSL listener, and turn it on or off while the
+/// proxy is running.
+#[derive(Default)]
+pub struct WslListener {
+    enabled: AtomicBool,
+    status: StdMutex<WslStatus>,
+}
+
+impl WslListener {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn status(&self) -> WslStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn set_status(&self, status: WslStatus) {
+        *self.status.lock().unwrap() = status;
+    }
+
+    /// Address to listen on now, if any.
+    fn address(&self) -> Option<Ipv4Addr> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match wsl::detect() {
+            WslNetwork::Nat(address) => Some(address),
+            _ => None,
+        }
+    }
+}
+
+async fn accept_loop(listener: TcpListener, context: Arc<ClientContext>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, client_addr)) => {
+                tracing::debug!("New connection from {}", client_addr);
+                let context = Arc::clone(&context);
+                tokio::spawn(async move { context.handle(stream, client_addr).await });
+            }
+            Err(e) => {
+                tracing::error!("Accept error: {}", e);
+                break;
+            }
+        }
+    }
+
+    tracing::info!("Server loop terminated");
+}
+
+/// Listens on the WSL adapter only, so that the proxy and its credentials stay
+/// out of reach of the local network. The adapter appears when WSL starts, and
+/// its address changes when Windows restarts.
+async fn serve_wsl(port: u16, context: Arc<ClientContext>, wsl_listener: Arc<WslListener>) {
+    const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+    loop {
+        let Some(ip) = wsl_listener.address() else {
+            wsl_listener.set_status(WslStatus::Waiting);
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            continue;
+        };
+
+        let address = SocketAddr::from((ip, port));
+        match TcpListener::bind(address).await {
+            Ok(listener) => {
+                tracing::info!("Listening for WSL on {}", address);
+                wsl_listener.set_status(WslStatus::Listening(address));
+                let network_change = async {
+                    while wsl_listener.address() == Some(ip) {
+                        tokio::time::sleep(CHECK_INTERVAL).await;
+                    }
+                };
+                tokio::select! {
+                    _ = accept_loop(listener, Arc::clone(&context)) => {}
+                    _ = network_change => {}
+                }
+                // Read the address again at once
+                continue;
+            }
+            Err(e) => {
+                let failed = WslStatus::Failed(format!("{}: {}", address, e));
+                if wsl_listener.status() != failed {
+                    tracing::warn!("Unable to listen for WSL on {}: {}", address, e);
+                    wsl_listener.set_status(failed);
+                }
+            }
+        }
+        tokio::time::sleep(CHECK_INTERVAL).await;
+    }
 }
 
 /// What every client connection needs.

@@ -44,6 +44,8 @@ pub struct Config {
     
     // Port local
     pub local_port: u16,
+    /// Also listen on the WSL network adapter
+    pub listen_wsl: bool,
     
     // Authentification
     pub http_auth_enabled: bool,
@@ -88,6 +90,7 @@ impl Default for Config {
             proxy_host: String::new(),
             proxy_port: 80,
             local_port: 3129,
+            listen_wsl: false,
             http_auth_enabled: false,
             use_current_credentials: cfg!(windows),
             proxy_username: String::new(),
