@@ -40,15 +40,11 @@ struct PacState {
 #[derive(Clone)]
 struct CacheEntry {
     stored_at: Instant,
-    proxies: Vec<String>,
-    kind: CacheEntryKind,
+    answer: PacAnswer,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CacheEntryKind {
-    Positive,
-    Negative,
-}
+/// The proxies to use, or why the script gave none.
+type PacAnswer = std::result::Result<Vec<String>, String>;
 
 struct PacVm {
     script_hash: u64,
@@ -248,7 +244,7 @@ impl PacResolver {
                         key,
                         url
                     );
-                    return Ok(cached);
+                    return cached.map_err(anyhow::Error::msg);
                 }
 
                 tracing::debug!(
@@ -259,7 +255,7 @@ impl PacResolver {
 
                 self.spawn_refresh_if_needed(&mut state, &key, url);
 
-                return Ok(cached);
+                return cached.map_err(anyhow::Error::msg);
             }
 
             if let Some(notify) = state.in_flight.get(&key).cloned() {
@@ -311,17 +307,13 @@ impl PacResolver {
         let url_for_blocking = url.clone();
         let resolved = tokio::task::spawn_blocking(move || resolver.resolve_blocking(&url_for_blocking)).await;
 
-        let (result, kind) = match resolved {
-            Ok(Ok(proxies)) => (proxies, CacheEntryKind::Positive),
-            Ok(Err(e)) => {
-                tracing::error!("Error during proxy resolution: {:?}", e);
-                (vec!["DIRECT".to_string()], CacheEntryKind::Negative)
-            }
-            Err(e) => {
-                tracing::error!("PAC spawn_blocking task error: {}", e);
-                (vec!["DIRECT".to_string()], CacheEntryKind::Negative)
-            }
-        };
+        // A failure is not a direct connection: the company proxy would be skipped
+        let answer: PacAnswer = resolved
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(|e| format!("The PAC file failed for this address. {:#}", e));
+        if let Err(e) = &answer {
+            tracing::error!("{} ({})", e, url);
+        }
 
         let mut state = self.state.lock().await;
         if state.generation == generation {
@@ -329,8 +321,7 @@ impl PacResolver {
                 key.clone(),
                 CacheEntry {
                     stored_at: Instant::now(),
-                    proxies: result.clone(),
-                    kind,
+                    answer: answer.clone(),
                 },
             );
         }
@@ -339,7 +330,7 @@ impl PacResolver {
             notify.notify_waiters();
         }
 
-        Ok(result)
+        answer.map_err(anyhow::Error::msg)
     }
 
     fn resolve_blocking(&self, url: &str) -> Result<Vec<String>> {
@@ -373,7 +364,7 @@ impl PacResolver {
         let proxy_list = parse_pac_result(&result);
 
         if proxy_list.is_empty() {
-            tracing::warn!("No proxy found for: {}", url);
+            tracing::debug!("No proxy needed for: {}", url);
             Ok(vec!["DIRECT".to_string()])
         } else {
             tracing::debug!("Proxies found for {}: {:?}", url, proxy_list);
@@ -932,7 +923,11 @@ fn extract_host(url: &str) -> String {
 }
 
 /// Parse PAC result (e.g.: "PROXY proxy:8080; DIRECT" -> vec!["PROXY proxy:8080", "DIRECT"])
+/// A script that returns nothing asks for no proxy.
 fn parse_pac_result(result: &str) -> Vec<String> {
+    if matches!(result.trim(), "null" | "undefined") {
+        return Vec::new();
+    }
     result
         .split(';')
         .map(|s| s.trim().to_string())
@@ -960,7 +955,7 @@ fn get_cached_from_state(
     key: &str,
     cache_ttl: Duration,
     stale_ttl: Duration,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(PacAnswer, bool)> {
     if let Some(entry) = state.cache.get(key) {
         if let Some(result) = cache_entry_status(entry, cache_ttl, stale_ttl) {
             return Some(result);
@@ -975,20 +970,17 @@ fn cache_entry_status(
     entry: &CacheEntry,
     cache_ttl: Duration,
     stale_ttl: Duration,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(PacAnswer, bool)> {
     let age = entry.stored_at.elapsed();
 
-    if entry.kind == CacheEntryKind::Negative {
-        if age <= PAC_NEGATIVE_TTL {
-            return Some((entry.proxies.clone(), true));
-        }
-        return None;
+    if entry.answer.is_err() {
+        return (age <= PAC_NEGATIVE_TTL).then(|| (entry.answer.clone(), true));
     }
 
     if age <= cache_ttl {
-        Some((entry.proxies.clone(), true))
+        Some((entry.answer.clone(), true))
     } else if age <= stale_ttl {
-        Some((entry.proxies.clone(), false))
+        Some((entry.answer.clone(), false))
     } else {
         None
     }

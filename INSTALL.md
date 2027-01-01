@@ -2,7 +2,7 @@
 
 > **Project status: stable release**
 
-Current version: **1.4.0**
+Current version: **1.4.1**
 
 **This project is open source and developed with AI assistance.**
 

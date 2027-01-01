@@ -106,7 +106,7 @@ impl Default for Config {
             local_port: 3129,
             listen_wsl: false,
             http_auth_enabled: false,
-            use_current_credentials: cfg!(windows),
+            use_current_credentials: false,
             proxy_username: String::new(),
             proxy_password: String::new(),
             proxy_password_protected: String::new(),
@@ -151,9 +151,13 @@ impl Config {
 
         let parsed = std::fs::read_to_string(config_path)
             .map_err(anyhow::Error::from)
-            .and_then(|content| Ok(toml::from_str::<Config>(&content)?));
-        let mut config = match parsed {
-            Ok(config) => config,
+            .and_then(|content| {
+                let config = toml::from_str::<Config>(&content)?;
+                let auth_is_set = content.parse::<toml::Table>()?.contains_key("http_auth_enabled");
+                Ok((config, auth_is_set))
+            });
+        let (mut config, auth_is_set) = match parsed {
+            Ok(parsed) => parsed,
             Err(e) => {
                 let copy = config_path.with_file_name(INVALID_CONFIG_FILE_NAME);
                 match std::fs::copy(config_path, &copy) {
@@ -170,7 +174,13 @@ impl Config {
                 }
             }
         };
-        config.normalize_auth_settings();
+        // Only guess for a file that does not say it: "no sign-in" is a choice
+        if !auth_is_set {
+            config.guess_http_auth();
+        }
+        if !config.http_auth_enabled {
+            config.use_current_credentials = false;
+        }
         config.read_protected_password(config_path);
 
         tracing::info!("Configuration loaded from {:?}", config_path);
@@ -235,17 +245,11 @@ impl Config {
         Ok(config_dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
     }
 
-    fn normalize_auth_settings(&mut self) {
-        if !self.http_auth_enabled {
-            // Without BASIC, they are the credentials of a SOCKS proxy
-            let http_credentials = self.http_auth_protocol == HttpAuthProtocol::BASIC
-                && !(self.proxy_username.is_empty() && self.proxy_password.is_empty());
-            self.http_auth_enabled = self.use_current_credentials || http_credentials;
-        }
-
-        if !self.http_auth_enabled {
-            self.use_current_credentials = false;
-        }
+    fn guess_http_auth(&mut self) {
+        // Without BASIC, they are the credentials of a SOCKS proxy
+        let http_credentials = self.http_auth_protocol == HttpAuthProtocol::BASIC
+            && !(self.proxy_username.is_empty() && self.proxy_password.is_empty());
+        self.http_auth_enabled = self.use_current_credentials || http_credentials;
     }
 }
 
@@ -290,6 +294,29 @@ mod tests {
 
         assert!(error.contains(INVALID_CONFIG_FILE_NAME), "{}", error);
         assert_eq!(copy, broken);
+    }
+
+    #[test]
+    fn no_sign_in_stays_so_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("winfoomrust-sign-in-{}", std::process::id()));
+        let path = dir.join(CONFIG_FILE_NAME);
+        Config::default().save_to(&path).unwrap();
+        assert!(!Config::load_from(&path).unwrap().http_auth_enabled);
+
+        for (content, expected) in [
+            // Saved by version 1.4.0 after a first start without sign-in
+            ("http_auth_enabled = false\nuse_current_credentials = true\n", false),
+            ("http_auth_enabled = true\nuse_current_credentials = true\n", true),
+            // Without the main setting, the others decide
+            ("use_current_credentials = true\n", true),
+            ("proxy_host = \"proxy.company.com\"\n", false),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.http_auth_enabled, expected, "{content}");
+            assert_eq!(config.use_current_credentials, expected, "{content}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

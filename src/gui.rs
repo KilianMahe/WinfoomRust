@@ -2,7 +2,7 @@
 use crate::config::{Config, ProxyType, HttpAuthProtocol};
 use crate::bypass;
 use crate::pac::{PacResolver, PAC_RETRY_INTERVAL};
-use crate::proxy::{ProxyServer, WslListener, WslStatus};
+use crate::proxy::{map_pac_entry_to_proxy_url, ProxyServer, WslListener, WslStatus};
 #[cfg(windows)]
 use crate::startup;
 use crate::tray::{TrayController, TrayEvent};
@@ -38,7 +38,7 @@ pub struct WinfoomrustApp {
     show_password: bool,
     #[cfg(windows)]
     start_with_windows: bool,
-    runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Handle,
     initialized: bool,
     test_result: Arc<Mutex<Option<Result<String, String>>>>,
     proxy_lifecycle_tx: Sender<ProxyLifecycleEvent>,
@@ -70,7 +70,12 @@ struct PacSelectionInfo {
 }
 
 impl WinfoomrustApp {
-    pub fn new(config: Config, config_error: Option<String>, ctx: &egui::Context) -> Self {
+    pub fn new(
+        config: Config,
+        config_error: Option<String>,
+        ctx: &egui::Context,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -87,7 +92,7 @@ impl WinfoomrustApp {
             show_password: false,
             #[cfg(windows)]
             start_with_windows: startup::starts_with_windows(),
-            runtime: tokio::runtime::Runtime::new().unwrap(),
+            runtime,
             initialized: false,
             test_result: Arc::new(Mutex::new(None)),
             proxy_lifecycle_tx,
@@ -278,7 +283,7 @@ impl WinfoomrustApp {
         let raw_entries = entries.clone();
 
         for entry in entries {
-            if let Some(proxy_url) = Self::map_pac_entry_to_proxy_url(&entry) {
+            if let Some(proxy_url) = map_pac_entry_to_proxy_url(&entry) {
                 return Ok(PacSelectionInfo {
                     query_url: url.to_string(),
                     selected_proxy: proxy_url,
@@ -296,47 +301,7 @@ impl WinfoomrustApp {
             }
         }
 
-        Ok(PacSelectionInfo {
-            query_url: url.to_string(),
-            selected_proxy: "DIRECT".to_string(),
-            raw_entries,
-        })
-    }
-
-    fn map_pac_entry_to_proxy_url(entry: &str) -> Option<String> {
-        let trimmed = entry.trim();
-        if trimmed.eq_ignore_ascii_case("DIRECT") || trimmed.eq_ignore_ascii_case("direct://") {
-            return None;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("socks://")
-            || lower.starts_with("socks4://")
-            || lower.starts_with("socks5://")
-            || lower.starts_with("socks5h://")
-        {
-            return Some(trimmed.to_string());
-        }
-
-        let mut parts = trimmed.split_whitespace();
-        let kind = parts.next()?.to_ascii_uppercase();
-        let endpoint = parts.next()?;
-
-        if parts.next().is_some() {
-            return None;
-        }
-
-        let scheme = match kind.as_str() {
-            "PROXY" | "HTTP" => "http",
-            "SOCKS" => "socks5h",
-            "SOCKS4" => "socks4",
-            "SOCKS5" => "socks5h",
-            _ => return None,
-        };
-
-        Some(format!("{}://{}", scheme, endpoint))
+        Err(format!("no usable proxy in the PAC answer {}", Self::format_pac_raw_entries(&raw_entries)))
     }
 
     fn format_pac_raw_entries(entries: &[String]) -> String {
@@ -681,7 +646,7 @@ impl WinfoomrustApp {
                 AuthChoice::WindowsNtlm | AuthChoice::None => HttpAuthProtocol::NTLM,
             };
             if selected == AuthChoice::None {
-                // Saved credentials would switch authentication on again at the next start
+                // A SOCKS proxy given by a PAC file would receive them
                 config.proxy_username.clear();
                 config.proxy_password.clear();
             }

@@ -846,7 +846,7 @@ async fn build_upstream_proxy_candidates(
                     );
                     candidates.push(None);
                 } else {
-                    tracing::debug!(
+                    tracing::warn!(
                         "PAC entry ignored for URL {}: '{}'",
                         request_url,
                         pac_entry
@@ -854,12 +854,9 @@ async fn build_upstream_proxy_candidates(
                 }
             }
 
+            // Going direct is only for a file that says so
             if candidates.is_empty() {
-                tracing::debug!(
-                    "PAC returns no usable proxy for URL {} -> DIRECT",
-                    request_url
-                );
-                return Ok(vec![None]);
+                anyhow::bail!("The PAC file gives no usable proxy for {}", request_url);
             }
 
             Ok(candidates)
@@ -891,7 +888,7 @@ async fn build_upstream_proxy_candidates(
     }
 }
 
-fn map_pac_entry_to_proxy_url(entry: &str) -> Option<String> {
+pub fn map_pac_entry_to_proxy_url(entry: &str) -> Option<String> {
     let trimmed = entry.trim();
     if trimmed.eq_ignore_ascii_case("DIRECT") || trimmed.eq_ignore_ascii_case("direct://") {
         return None;
@@ -918,6 +915,7 @@ fn map_pac_entry_to_proxy_url(entry: &str) -> Option<String> {
 
     let scheme = match kind.as_str() {
         "PROXY" | "HTTP" => "http",
+        "HTTPS" => "https",
         "SOCKS" => "socks5h",
         "SOCKS4" => "socks4",
         "SOCKS5" => "socks5h",

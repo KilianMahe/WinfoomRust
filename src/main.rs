@@ -93,8 +93,7 @@ fn init_tracing(log_dir: &Path, log_level: &str) -> tracing_appender::non_blocki
     guard
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     if !startup::is_first_instance() {
         return Ok(());
@@ -141,13 +140,16 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    let runtime = tokio::runtime::Runtime::new()?;
+    let handle = runtime.handle().clone();
+
     // Launch the application
-    match eframe::run_native(
+    let result = eframe::run_native(
         "WinfoomRust",
         options,
-        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, config_error, &cc.egui_ctx)))),
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(anyhow::anyhow!("eframe error: {:?}", e)),
-    }
+        Box::new(|cc| Ok(Box::new(gui::WinfoomrustApp::new(config, config_error, &cc.egui_ctx, handle)))),
+    );
+    // Do not wait for a PAC download that is still running
+    runtime.shutdown_background();
+    result.map_err(|e| anyhow::anyhow!("eframe error: {:?}", e))
 }

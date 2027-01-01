@@ -314,6 +314,45 @@ async fn an_unreachable_proxy_is_tried_last_for_a_while() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pac_file_that_fails_never_leads_to_a_direct_connection() {
+    let (origin, log) = fake_http_server(CREATED).await;
+    // A proxy reached with TLS: the first byte tells that the handshake started
+    let tls_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_proxy.local_addr().unwrap().port();
+    let first_byte = tokio::spawn(async move { tls_proxy.accept().await.unwrap().0.read_u8().await.unwrap() });
+
+    for (name, answer, reached) in [
+        ("error", "missing.value".to_string(), false),
+        ("unknown", "'QUIC 127.0.0.1:1'".to_string(), false),
+        ("https", format!("'HTTPS 127.0.0.1:{tls_port}'"), false),
+        ("null", "null".to_string(), true),
+        ("direct", "'DIRECT'".to_string(), true),
+    ] {
+        log.lock().unwrap().clear();
+        let path = std::env::temp_dir().join(format!("winfoomrust-{name}-{}.pac", std::process::id()));
+        std::fs::write(&path, format!("function FindProxyForURL(url, host) {{ return {answer}; }}")).unwrap();
+        let (_server, port) = start_proxy(|c| {
+            c.proxy_type = ProxyType::PAC;
+            c.proxy_pac_file_location = path.to_str().unwrap().into();
+        })
+        .await;
+        std::fs::remove_file(&path).unwrap();
+
+        // Twice, so that the second answer comes from the cache
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = format!("GET http://127.0.0.1:{origin}/ HTTP/1.1\r\nHost: r\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let expected = if reached { "HTTP/1.1 201" } else { "HTTP/1.1 502" };
+            let received = response(&mut client).await;
+            assert!(received.starts_with(expected), "{name}: {received}");
+        }
+        assert_eq!(log.lock().unwrap().len(), if reached { 2 } else { 0 }, "{name}");
+    }
+    assert_eq!(first_byte.await.unwrap(), 0x16);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn socks5_uses_the_saved_credentials() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let socks = listener.local_addr().unwrap().port();

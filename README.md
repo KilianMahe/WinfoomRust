@@ -4,7 +4,7 @@
 
 HTTP(S) facade proxy in Rust for working with HTTP, SOCKS, and PAC proxies, with a desktop GUI.
 
-Current version: **1.4.0**
+Current version: **1.4.1**
 
 **This project is open source and developed with AI assistance.**
 
@@ -15,7 +15,7 @@ Current version: **1.4.0**
 ## Table of Contents
 
 - [Overview](#overview)
-- [What's New in 1.4.0](#whats-new-in-140)
+- [What's New in 1.4.1](#whats-new-in-141)
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [Installation](#installation)
@@ -33,11 +33,12 @@ Current version: **1.4.0**
 WinfoomRust is a reimplementation of [Winfoom](https://github.com/ecovaci/winfoom) in Rust.  
 The application exposes a local proxy (default `127.0.0.1:3129`) and relays requests to an upstream proxy, handling authentication and connectivity scenarios.
 
-## What's New in 1.4.0
+## What's New in 1.4.1
 
-- **Quit:** the notification icon menu now closes the application even when its window is hidden.
-- **Libraries:** all the libraries moved to their current major versions, including the interface (egui) and the PAC engine (boa). Fields and buttons are slightly rounder.
-- **Build:** compiling the project now needs Rust 1.95 or later.
+- **PAC errors:** when the PAC script fails for an address, or gives no proxy the application knows, the request now gets a 502 error with the cause. It was sent directly before, without the proxy.
+- **PAC and HTTPS proxies:** an `HTTPS proxy:port` answer now uses this proxy, with TLS.
+- **Sign-in:** `None` no longer becomes `Windows session (NTLM)` after a restart. If that already happened, select `None` once.
+- **Quit:** the application no longer ends with an internal error.
 
 ## Features
 
@@ -150,6 +151,8 @@ In `PAC` mode, the application directly evaluates the configured PAC file:
 
 Evaluation uses a built-in JavaScript engine (`boa_engine`) that implements all standard PAC functions. The PAC file configured in the application is used directly, independently of system proxy settings, and is downloaded without going through a proxy.
 
+- `HTTPS proxy:port` answers reach the proxy with TLS.
+- If the script fails, or gives no proxy the application knows, the request gets an error and is not sent directly.
 - The file is read again every hour (`pac_refresh_seconds`, `0` to read it only once). If that fails, the previous one stays in use.
 - If the file cannot be loaded when the proxy starts, for example because the network or the VPN is not ready, the application tries again every 10 seconds. Until then, requests get an error and are not sent directly.
 
